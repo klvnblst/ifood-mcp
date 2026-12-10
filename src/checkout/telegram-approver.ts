@@ -80,6 +80,11 @@ export class TelegramApprover {
   /** approval id → messages we sent about it (to update them later). */
   private sent = new Map<string, { chatId: number; messageId: number }[]>();
   private readonly api: string;
+  private botUsername?: string;
+  private lastPollOkAt?: number;
+  private consecutiveErrors = 0;
+  private lastError?: string;
+  private lastNoticeAt = new Map<string, number>();
 
   constructor(
     private readonly guard: CheckoutGuard,
@@ -104,17 +109,52 @@ export class TelegramApprover {
     })`;
   }
 
+  getStatus() {
+    return {
+      running: this.running,
+      configured: this.configured,
+      mode: this.cfg.mode,
+      botUsername: this.botUsername,
+      lastPollOkAt: this.lastPollOkAt ? new Date(this.lastPollOkAt).toISOString() : undefined,
+      consecutiveErrors: this.consecutiveErrors,
+      lastError: this.lastError,
+    };
+  }
+
+  /**
+   * Send a short non-approval notice (e.g. Chrome asking for human confirmation)
+   * to the configured owner(s), rate-limited per `key` to prevent spam.
+   */
+  async notifyOwner(key: string, text: string, minGapMs = 120_000): Promise<void> {
+    if (!this.configured) return;
+    const now = Date.now();
+    if (now - (this.lastNoticeAt.get(key) ?? 0) < minGapMs) return;
+    this.lastNoticeAt.set(key, now);
+    for (const uid of this.cfg.allowedUserIds) {
+      await this.send(uid, text);
+    }
+  }
+
   /* ------------------------------- Bot API ------------------------------- */
 
   private scrub(s: string): string {
     return s.split(this.cfg.token).join("<token>");
   }
 
+  private describeError(e: unknown): string {
+    const err = e as Error & { cause?: { code?: string; message?: string } };
+    const base = err?.message || String(e);
+    const c = err?.cause;
+    const detail = c ? [c.code, c.message].filter(Boolean).join(": ") : "";
+    return this.scrub(detail && !base.includes(detail) ? `${base} (${detail})` : base);
+  }
+
   private async call<T>(method: string, body: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
     const signal = this.abort ? AbortSignal.any([this.abort.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
     const res = await fetch(`${this.api}/${method}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      // Avoid Node/undici reusing a pooled keep-alive socket that Telegram's nginx already closed.
+      headers: { "content-type": "application/json", connection: "close" },
       body: JSON.stringify(body),
       signal,
     });
@@ -138,7 +178,7 @@ export class TelegramApprover {
         ...(buttons ? { reply_markup: { inline_keyboard: buttons } } : {}),
       });
     } catch (e) {
-      console.error(`[telegram] sendMessage failed: ${this.scrub((e as Error).message)}`);
+      console.error(`[telegram] sendMessage failed: ${this.describeError(e)}`);
       return undefined;
     }
   }
@@ -155,7 +195,7 @@ export class TelegramApprover {
       });
     } catch (e) {
       if (!/not modified/i.test((e as Error).message)) {
-        console.error(`[telegram] editMessageText failed: ${this.scrub((e as Error).message)}`);
+        console.error(`[telegram] editMessageText failed: ${this.describeError(e)}`);
       }
     }
   }
@@ -222,6 +262,12 @@ export class TelegramApprover {
         return `⚠️ <b>Cancelada:</b> ${escapeHtml(a.reason ?? "o carrinho mudou")}. Peça ao bot uma nova aprovação.`;
       case "expired":
         return "⌛ <b>Expirada.</b> Peça ao bot uma nova aprovação.";
+      case "used":
+        return "⏳ <b>Finalizando pedido no iFood…</b>";
+      case "succeeded":
+        return "🎉 <b>Pedido realizado!</b> Acompanhe pelo bot ou pelo app do iFood.";
+      case "failed":
+        return `⚠️ <b>Falhou ao finalizar no iFood</b>${a.result ? ` (${escapeHtml(a.result.slice(0, 140))})` : ""}. Confira os pedidos ativos antes de tentar de novo.`;
       default:
         return `Status: ${escapeHtml(a.status)}`;
     }
@@ -268,13 +314,14 @@ export class TelegramApprover {
   }
 
   private async loop(): Promise<void> {
-    const timeout = this.cfg.pollTimeoutSec ?? 50;
+    const timeout = this.cfg.pollTimeoutSec ?? 25;
     let backoff = 1000;
     try {
       const me = await this.call<TgUser & { username?: string }>("getMe", {});
+      this.botUsername = me.username;
       console.error(`[telegram] approval bot @${me.username ?? me.id} ready — ${this.describe()}`);
     } catch (e) {
-      console.error(`[telegram] getMe failed: ${this.scrub((e as Error).message)}`);
+      console.error(`[telegram] getMe failed: ${this.describeError(e)}`);
     }
     while (this.running) {
       try {
@@ -284,18 +331,23 @@ export class TelegramApprover {
           (timeout + 15) * 1000
         );
         backoff = 1000;
+        this.lastPollOkAt = Date.now();
+        this.consecutiveErrors = 0;
+        this.lastError = undefined;
         for (const u of updates) {
           this.offset = Math.max(this.offset, u.update_id + 1);
           try {
             if (u.callback_query) await this.onCallback(u.callback_query);
             else if (u.message) await this.onMessage(u.message);
           } catch (e) {
-            console.error(`[telegram] update failed: ${this.scrub((e as Error).message)}`);
+            console.error(`[telegram] update failed: ${this.describeError(e)}`);
           }
         }
       } catch (e) {
         if (!this.running) break;
         const err = e as Error;
+        this.consecutiveErrors++;
+        this.lastError = this.describeError(e);
         if (err instanceof TelegramApiError && err.code === 409) {
           console.error(
             "[telegram] another program is reading this bot's updates (or a webhook is set). Use a bot ONLY for approvals, not the one your chat bot uses."
@@ -306,7 +358,7 @@ export class TelegramApprover {
           this.running = false;
           break;
         } else {
-          console.error(`[telegram] polling error: ${this.scrub(err.message)}`);
+          console.error(`[telegram] polling error: ${this.lastError}`);
         }
         await sleep(backoff);
         backoff = Math.min(backoff * 2, 60_000);

@@ -110,7 +110,7 @@ Sem systemd, rode `scripts/ifood-chrome.sh` (ou crie um atalho para ele). O perf
 
 Como funciona e quais são os limites:
 - Nada é disfarçado. É um Chrome normal, só com perfil próprio e a depuração remota oficial do Chrome ligada nele. Os pedidos são `fetch` feitos pela própria página do iFood, que já passou pela verificação.
-- **Captcha antes de buscar:** ao abrir ou recarregar a aba, o servidor espera o script anti-bot do iFood terminar e o cookie dele (`_px3`) ficar válido antes da primeira chamada. Se a aba mostrar uma verificação ("Pressione e segure" / "Confirme que é humano"), ele traz a aba para frente e espera até 90 s (`IFOOD_BROWSER_CHALLENGE_TIMEOUT_SEC`) você resolver, **sem fazer nenhuma chamada**. Se você não resolver a tempo, o bot recebe uma mensagem pedindo para você resolver na aba. A aba parada por muito tempo é recarregada antes da próxima chamada, para renovar o cookie.
+- **Captcha antes de buscar:** ao abrir ou recarregar a aba, o servidor espera o script anti-bot do iFood terminar e o cookie dele (`_px3`) ficar válido antes da primeira chamada. Se o Chrome pedir "Permitir depuração remota?" ou a aba mostrar uma verificação ("Pressione e segure" / "Confirme que é humano"), o servidor avisa imediatamente pelo bot do Telegram (e por notificação no desktop, se disponível), traz a aba para frente e espera até 90 s (`IFOOD_BROWSER_CHALLENGE_TIMEOUT_SEC`) você resolver, **sem fazer nenhuma chamada**. Se você não resolver a tempo, o bot recebe uma mensagem pedindo para você resolver na aba. A aba parada por muito tempo é recarregada antes da próxima chamada, para renovar o cookie.
 - **Espaçamento:** uma chamada por vez, com pelo menos 2 s entre buscas (veja "Espaçamento das chamadas ao iFood" mais abaixo).
 - **Login sem copiar nada:** na página de login aparece o botão **"Entrar com o meu Chrome"**. Ele lê o login do iFood (cookies `aAccessToken`, `aRefreshToken`, `aAccountId`…) na aba do servidor, confere com o iFood, confere `ALLOWED_IFOOD_ACCOUNT_IDS` e salva criptografado. Os tokens vão do Chrome para o servidor no mesmo PC e não aparecem em nenhum lugar.
 - **O login acompanha o Chrome:** o site do iFood renova o próprio login e troca o refresh token a cada renovação. Por isso, neste modo, o servidor nunca gasta o refresh token (isso deslogaria o site). Quando o acesso salvo vence, ele lê o login atual na aba do iFood (recarregando a aba, se preciso). Enquanto esse Chrome estiver logado no iFood, você não precisa logar de novo. Ele só aceita a mesma conta.
@@ -372,6 +372,7 @@ npm run dev:stdio    # stdio com recarga automática
 npm run build        # tsc → build/
 npm run typecheck    # tsc --noEmit
 npm test             # testes node:test (iFood simulado, sem rede)
+npm run doctor       # diagnóstico da instalação local (sem imprimir segredos)
 ```
 
 Estrutura do projeto:
@@ -430,7 +431,7 @@ test/                   testes da trava, das ferramentas e da comparação de pr
 - 🤖 Rode o servidor num lugar onde os seus bots **não consigam ler** o `.env` nem a memória do processo, como outro container ou outro usuário do sistema. Um bot com acesso de shell aos mesmos arquivos consegue ler o PIN e os tokens, e aí nenhuma página de aprovação te protege.
 
 **Seus dados**
-- 🔒 Modo HTTP: os tokens do iFood ficam só em memória e nunca vão para o disco. Reiniciar o processo exige novo login.
+- 🔒 Modo HTTP: sem `IFOOD_TOKEN_ENCRYPTION_KEY`, os tokens do iFood ficam só em memória (reiniciar pede login de novo). Com a chave definida, as sessões e os clientes OAuth ficam salvos criptografados com AES‑256‑GCM em `~/.ifood-mcp/http-state.enc` (permissão 0600).
 - 🔒 Modo stdio: os tokens renovados só são salvos se `IFOOD_TOKEN_ENCRYPTION_KEY` estiver definida. Eles ficam criptografados com AES‑256‑GCM em `~/.ifood-mcp/tokens.enc` (permissão 0600). Versões antigas gravavam `~/.ifood-tokens.json` em texto puro; se você tiver esse arquivo, apague. O servidor avisa na inicialização.
 - 🌐 As chamadas de saída só vão para hosts `https://*.ifood.com.br` de uma lista fixa. Redirecionamentos nunca são seguidos, e há limites de tempo e de tamanho. Os IDs usados nas URLs são validados, o que bloqueia injeção de caminho com `../`.
 - 🙈 Campos que parecem tokens (`access_token`, `refresh_token`, `secret_key`…) são ocultados das respostas e das mensagens de erro.

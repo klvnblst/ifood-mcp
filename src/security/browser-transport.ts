@@ -110,6 +110,11 @@ export function browserSafeHeaders(headers: Record<string, unknown>): Record<str
   return out;
 }
 
+export type HumanActionNotice = {
+  kind: "allow-debug" | "challenge";
+  message: string;
+};
+
 export interface BrowserTransportOptions {
   mode?: "launch" | "attach";
   executablePath: string;
@@ -123,6 +128,8 @@ export interface BrowserTransportOptions {
   /** Max wait for the iFood page's anti-bot script to settle before the first call (ms). */
   settleTimeoutMs?: number;
   headless?: boolean;
+  /** Optional callback to alert the user (e.g. Telegram/desktop) when Chrome needs human attention. */
+  onHumanActionNeeded?: (notice: HumanActionNotice) => void;
 }
 
 export class BrowserTransport {
@@ -131,8 +138,34 @@ export class BrowserTransport {
   private starting?: Promise<Page>;
   /** Until when the tab's anti-bot cookie is known to be good (no need to check before each call). */
   private freshUntil = 0;
+  /** Last time goHome() finished, to avoid redundant back-to-back reloads. */
+  private lastHomeAt = 0;
+  private onHumanAction?: (notice: HumanActionNotice) => void;
 
-  constructor(private readonly opts: BrowserTransportOptions) {}
+  constructor(private readonly opts: BrowserTransportOptions) {
+    this.onHumanAction = opts.onHumanActionNeeded;
+  }
+
+  setHumanActionNotifier(fn: ((notice: HumanActionNotice) => void) | undefined): void {
+    this.onHumanAction = fn;
+  }
+
+  getStatus() {
+    return {
+      mode: this.opts.mode ?? "launch",
+      connected: !!this.browser?.connected,
+      hasPage: !!this.page && !this.page.isClosed(),
+      freshCookie: this.freshUntil > Date.now(),
+    };
+  }
+
+  private notifyHuman(notice: HumanActionNotice): void {
+    try {
+      this.onHumanAction?.(notice);
+    } catch {
+      // notifier failures must never break iFood requests
+    }
+  }
 
   /** Opens Chrome on iFood (if needed) and waits for Cloudflare to let it in. */
   async ready(): Promise<Page> {
@@ -206,31 +239,60 @@ export class BrowserTransport {
     }
     const { default: puppeteer } = await import("puppeteer-core");
     let browser: Browser;
+    let connectTimer: NodeJS.Timeout | undefined;
+    let promptNoticeTimer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    const connectPromise = puppeteer.connect({
+      browserWSEndpoint: endpoint,
+      defaultViewport: null,
+      // Only ever attach to the blank tab we open ourselves: never the user's other tabs,
+      // not even other iFood tabs. The window's own iFood tab stays free of automation,
+      // which is where a human passes Cloudflare's check and logs in.
+      targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank",
+    });
     try {
       // Chrome holds the connection until the user clicks "Allow" in its dialog.
+      // If it doesn't connect within 4s, notify the user so they don't wait 90s in silence.
+      promptNoticeTimer = setTimeout(() => {
+        this.notifyHuman({
+          kind: "allow-debug",
+          message:
+            '🖥️ O Chrome do iFood está aberto no PC aguardando você clicar em "Permitir depuração remota?" para o bot continuar.',
+        });
+      }, 4_000);
+      promptNoticeTimer.unref?.();
       browser = await Promise.race([
-        puppeteer.connect({
-          browserWSEndpoint: endpoint,
-          defaultViewport: null,
-          // Only ever attach to the blank tab we open ourselves: never the user's other tabs,
-          // not even other iFood tabs. The window's own iFood tab stays free of automation,
-          // which is where a human passes Cloudflare's check and logs in.
-          targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank",
+        connectPromise,
+        new Promise<never>((_, rej) => {
+          connectTimer = setTimeout(() => {
+            timedOut = true;
+            rej(new Error("ninguém clicou em Permitir a tempo"));
+          }, this.opts.challengeTimeoutMs ?? 90_000);
+          connectTimer.unref?.();
         }),
-        new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error("ninguém clicou em Permitir a tempo")), this.opts.challengeTimeoutMs ?? 180_000)
-        ),
       ]);
     } catch (e) {
+      if (timedOut) {
+        // Avoid leaving an orphaned DevTools connection if the user clicks Allow after timeout.
+        connectPromise.then(
+          (b) => b.disconnect().catch(() => {}),
+          () => {}
+        );
+      }
       throw new BrowserTransportError(
         `Não consegui conectar no seu Chrome (${(e as Error).message.slice(0, 160)}). Quando o Chrome perguntar "Permitir depuração remota?", clique em Permitir.`,
         "LAUNCH"
       );
+    } finally {
+      if (connectTimer) clearTimeout(connectTimer);
+      if (promptNoticeTimer) clearTimeout(promptNoticeTimer);
     }
     browser.on("disconnected", () => {
       if (this.browser === browser) {
         this.browser = undefined;
         this.page = undefined;
+        this.freshUntil = 0;
+        this.lastHomeAt = 0;
       }
     });
     this.browser = browser;
@@ -248,6 +310,7 @@ export class BrowserTransport {
     await page.goto(HOME_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
     await this.settle(page);
     await this.waitUntilClear(page);
+    this.lastHomeAt = Date.now();
   }
 
   /**
@@ -319,6 +382,11 @@ export class BrowserTransport {
         shown = true;
         console.error("[browser] iFood is showing a bot check (captcha) in its tab: waiting for the human");
         await page.bringToFront().catch(() => {});
+        this.notifyHuman({
+          kind: "challenge",
+          message:
+            '🖥️ O iFood abriu uma verificação ("Pressione e segure" / "Confirme que é humano") no Chrome do PC. Resolva lá para o bot continuar.',
+        });
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
@@ -352,35 +420,46 @@ export class BrowserTransport {
   }
 
   private async fetchOnce(page: Page, req: BrowserFetchRequest): Promise<BrowserFetchResponse> {
-    const out = await page.evaluate(
-      async (r: BrowserFetchRequest) => {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), r.timeoutMs);
-        try {
-          const resp = await fetch(r.url, {
-            method: r.method,
-            headers: r.headers,
-            body: r.body,
-            redirect: "manual",
-            cache: "no-store",
-            signal: ctrl.signal,
-          });
-          if (resp.type === "opaqueredirect") return { error: "REDIRECT" };
-          const text = await resp.text();
-          if (text.length > r.maxBytes) return { error: "TOO_LARGE" };
-          const headers: Record<string, string> = {};
-          resp.headers.forEach((v, k) => {
-            headers[k] = v;
-          });
-          return { status: resp.status, statusText: resp.statusText, headers, body: text };
-        } catch (e) {
-          return { error: (e as Error)?.name === "AbortError" ? "TIMEOUT" : "NETWORK", detail: String(e).slice(0, 200) };
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-      req
-    );
+    let out: BrowserFetchResponse | { error: string; detail?: string };
+    try {
+      out = await page.evaluate(
+        async (r: BrowserFetchRequest) => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), r.timeoutMs);
+          try {
+            const resp = await fetch(r.url, {
+              method: r.method,
+              headers: r.headers,
+              body: r.body,
+              redirect: "manual",
+              cache: "no-store",
+              signal: ctrl.signal,
+            });
+            if (resp.type === "opaqueredirect") return { error: "REDIRECT" };
+            const text = await resp.text();
+            if (text.length > r.maxBytes) return { error: "TOO_LARGE" };
+            const headers: Record<string, string> = {};
+            resp.headers.forEach((v, k) => {
+              headers[k] = v;
+            });
+            return { status: resp.status, statusText: resp.statusText, headers, body: text };
+          } catch (e) {
+            return { error: (e as Error)?.name === "AbortError" ? "TIMEOUT" : "NETWORK", detail: String(e).slice(0, 200) };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        req
+      );
+    } catch (e) {
+      if (this.page === page) this.page = undefined;
+      if (!this.browser?.connected) this.browser = undefined;
+      this.freshUntil = 0;
+      throw new BrowserTransportError(
+        `A aba do Chrome do iFood foi fechada ou interrompida (${(e as Error).message.slice(0, 160)}). Tente de novo.`,
+        "NETWORK"
+      );
+    }
     if ("error" in out) {
       const code = out.error as BrowserTransportError["code"];
       const msg =
@@ -403,7 +482,8 @@ export class BrowserTransport {
    */
   async readIfoodCookies(opts: { reload: boolean }): Promise<{ name: string; value: string }[]> {
     const page = await this.ready();
-    if (opts.reload) await this.goHome(page);
+    // Skip a redundant reload if ready() just loaded www.ifood.com.br seconds ago.
+    if (opts.reload && Date.now() - this.lastHomeAt > 10_000) await this.goHome(page);
     const cdp = await page.createCDPSession();
     try {
       const { cookies } = (await cdp.send("Network.getCookies", { urls: [HOME_URL] })) as {
@@ -420,6 +500,8 @@ export class BrowserTransport {
     const p = this.page;
     this.browser = undefined;
     this.page = undefined;
+    this.freshUntil = 0;
+    this.lastHomeAt = 0;
     if (this.opts.mode === "attach") {
       // Someone else's browser: blank our tab and let go. Closing it could close the
       // whole window when it is the last tab (e.g. the iFood-only Chrome). The next

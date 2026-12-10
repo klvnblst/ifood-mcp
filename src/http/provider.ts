@@ -39,7 +39,12 @@ export type ProviderConfig = {
   refreshTokenTtlSec?: number;
   /** Called when a user's last session is revoked (drop carts/approvals, etc.). */
   onUserLogout?: (userSub: string) => void;
+  /** Called immediately after a refresh token is rotated (e.g. flush persistence). */
+  onTokenRotated?: () => void;
 };
+
+const REFRESH_GRACE_SEC = 15;
+const MAX_RECENT_REFRESHES = 100;
 
 export class iFoodOAuthProvider implements OAuthServerProvider {
   readonly clientsStore = new InMemoryClientsStore();
@@ -47,6 +52,8 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
   readonly codes = new AuthCodeStore();
   readonly refreshTokens = new RefreshTokenStore();
   readonly userTokens = new UserTokenStore();
+  /** Short grace cache for concurrent/retried refresh calls by the exact same client. */
+  private recentRefreshes = new Map<string, { clientId: string; tokens: OAuthTokens; expiresAt: number }>();
 
   constructor(private readonly cfg: ProviderConfig) {}
 
@@ -125,6 +132,19 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
       console.warn(`[security] refresh refused client=${client.client_id.slice(0, 12)}: ${why}`);
       throw new InvalidGrantError(why);
     };
+
+    // Tolerate a brief retry/concurrent refresh from the exact same client_id
+    // (prevents stranding an MCP client if a response drops right after rotation).
+    const now = Math.floor(Date.now() / 1000);
+    const recent = this.recentRefreshes.get(refreshToken);
+    if (recent) {
+      if (recent.expiresAt >= now && recent.clientId === client.client_id) {
+        console.log(`[audit] refresh_grace_hit client=${client.client_id.slice(0, 12)}`);
+        return recent.tokens;
+      }
+      this.recentRefreshes.delete(refreshToken);
+    }
+
     const rec = this.refreshTokens.take(refreshToken);
     if (!rec) refuse("refresh token is invalid or expired");
     // A token shown by another client is burned (taken above), not handed back.
@@ -132,12 +152,19 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
     if (resource && rec.resource && rec.resource !== resource.href) refuse("resource mismatch");
     if (!this.userTokens.has(rec.userSub)) refuse("downstream session expired; re-authenticate via the login page");
 
-    return this.issueTokens({
+    const tokens = await this.issueTokens({
       clientId: client.client_id,
       userSub: rec.userSub,
       resource: rec.resource,
       scopes: scopes && scopes.length ? scopes : rec.scopes,
     });
+    if (this.recentRefreshes.size >= MAX_RECENT_REFRESHES) {
+      const oldest = this.recentRefreshes.keys().next().value;
+      if (oldest) this.recentRefreshes.delete(oldest);
+    }
+    this.recentRefreshes.set(refreshToken, { clientId: client.client_id, tokens, expiresAt: now + REFRESH_GRACE_SEC });
+    this.cfg.onTokenRotated?.();
+    return tokens;
   }
 
   /* ----------------------- token verification ----------------------- */
@@ -195,6 +222,8 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
     this.pending.sweep();
     this.codes.sweep();
     this.refreshTokens.sweep();
+    const t = Math.floor(Date.now() / 1000);
+    for (const [k, v] of this.recentRefreshes) if (v.expiresAt < t) this.recentRefreshes.delete(k);
   }
 
   /* ---------------------------- internals --------------------------- */

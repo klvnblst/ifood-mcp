@@ -256,4 +256,27 @@ test("pet: ração per kg, and a kit of sachês is priced on the whole kit", () 
   assert.equal(kit.size, "12x 100g");
   assert.equal(kit.pricePerKgOrL, 25); // 30.00 / 1.2kg, not 30.00 / 0.1kg
   assert.equal(kit.pricePerPiece, 2.5);
+
+  // sizeMatch uses total kit weight (1.2kg), not single piece weight (100g)
+  const sized = comparePrices(pet, { term: "marca z 1.2kg" }).offers;
+  assert.equal(sized[0].itemId, "s12");
+  assert.equal(sized[0].sizeMatch, true);
+});
+
+test("executeTool strips size from the very first ifood_compare_prices request", async () => {
+  const seen: { term: string; referer?: string }[] = [];
+  (ifoodHttp as unknown as { request: (c: unknown) => Promise<unknown> }).request = async (c) => {
+    const req = c as { params: Record<string, string>; headers?: Record<string, string> };
+    seen.push({ term: req.params.term, referer: req.headers?.referer });
+    return { status: 200, data: { sections: [store("m-a", "Mercado A", 0, [item("k1", "Creme de Leite Italac 500g", 1890)])] } };
+  };
+  const provider = { async getValidToken() { return { token: "t", accountId: "acc" }; } };
+  const def = toolDefinitions.find((d) => d.name === "ifood_compare_prices")!;
+  const r = await executeTool(def, { term: "creme de leite 500ml", brands: ["italac"], latitude: 1, longitude: 1 }, provider);
+  assert.equal(r.isError, undefined);
+  assert.deepEqual(
+    seen.map((s) => s.term),
+    ["creme de leite", "creme de leite italac"]
+  );
+  assert.match(seen[0].referer ?? "", /q=creme%20de%20leite$/);
 });

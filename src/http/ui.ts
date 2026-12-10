@@ -196,7 +196,7 @@ export function page(
 ): string {
   const title = opts.title ?? "iFood MCP · Autenticação";
   const scope = opts.scope ?? "MCP · Autenticação";
-  const footer = opts.footer ?? "OAuth 2.1 · PKCE S256 · tokens do iFood ficam só na memória do servidor";
+  const footer = opts.footer ?? "OAuth 2.1 · PKCE S256 · credenciais do iFood ficam protegidas neste servidor";
   return `<!doctype html><html lang="pt-BR"><head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>

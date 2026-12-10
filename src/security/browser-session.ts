@@ -102,6 +102,12 @@ export async function readBrowserSession(
     }
     session = sessionFromCookies(cookies);
     if (session && session.exp - now() > minValidity) break;
+    // If Chrome has neither access nor refresh cookie, reloading www.ifood.com.br
+    // cannot log the user in and would only trigger a redundant page load / bot check.
+    const hasAuthCookie = cookies.some(
+      (c) => (c.name === "aAccessToken" || c.name === "aRefreshToken") && c.value.trim().length > 0
+    );
+    if (!session && !hasAuthCookie) break;
   }
   if (!session) return { ok: false, reason: "logged-out" };
   if (opts.expectAccount && session.accountId.toLowerCase() !== opts.expectAccount.toLowerCase()) {

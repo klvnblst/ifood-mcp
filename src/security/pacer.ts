@@ -38,7 +38,7 @@ export class RequestPacer {
   private lastAt = 0;
   private lastSearchAt = 0;
   private cooldownUntil: Record<PacerBucket, number> = { search: 0, default: 0 };
-  private queuedUntil = 0;
+  private queuedUntil: Record<PacerBucket, number> = { search: 0, default: 0 };
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
 
@@ -51,7 +51,7 @@ export class RequestPacer {
   private earliestStart(bucket: PacerBucket): number {
     const t = this.now();
     const gap = bucket === "search" ? this.lastSearchAt + this.opts.searchGapMs : 0;
-    return Math.max(t, this.queuedUntil, this.lastAt + this.opts.defaultGapMs, gap, this.cooldownUntil[bucket]);
+    return Math.max(t, this.queuedUntil[bucket], this.lastAt + this.opts.defaultGapMs, gap, this.cooldownUntil[bucket]);
   }
 
   /** Runs fn when its turn comes. Throws PacerBusyError if that would take longer than maxWaitMs. */
@@ -63,7 +63,13 @@ export class RequestPacer {
     const wait = bucket === "search" ? start - this.now() : this.cooldownLeftMs(bucket);
     if (wait > this.opts.maxWaitMs) throw new PacerBusyError(Math.ceil(wait / 1000));
     // Reserve our slot so the next caller's estimate includes us.
-    this.queuedUntil = start + (bucket === "search" ? this.opts.searchGapMs : this.opts.defaultGapMs);
+    this.queuedUntil[bucket] = start + (bucket === "search" ? this.opts.searchGapMs : this.opts.defaultGapMs);
+
+    // Sleep out any active 429 cooldown for this bucket BEFORE grabbing the shared
+    // execution lock so a 20s search cooldown never blocks cart/order/checkout calls.
+    while (this.cooldownUntil[bucket] > this.now()) {
+      await this.sleep(this.cooldownUntil[bucket] - this.now());
+    }
 
     const prev = this.tail;
     let release!: () => void;

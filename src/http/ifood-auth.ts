@@ -13,7 +13,7 @@
  * later used on API calls.
  */
 
-import { MAIN_URL, ifoodHttp as axios } from "../security/net.js";
+import { MAIN_URL, clientPlatformHeaders, ifoodHttp as axios } from "../security/net.js";
 
 const TENANT_ID = "IFO";
 
@@ -29,14 +29,9 @@ const SHARED_HEADERS = (deviceId: string, sessionId: string): Record<string, str
   "content-type": "application/json",
   accept: "application/json, text/plain, */*",
   "accept-language": "pt-BR,pt;q=1",
-  app_version: "9.141.4",
-  browser: "Mac OS",
-  platform: "Desktop",
-  "user-agent":
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+  ...clientPlatformHeaders(),
   "x-client-application-key":
     process.env.IFOOD_CLIENT_KEY || "41a266ee-51b7-4c37-9e9d-5cd331f280d5",
-  "x-device-model": "Macintosh Brave",
   "x-ifood-device-id": deviceId,
   "x-ifood-session-id": sessionId,
 });

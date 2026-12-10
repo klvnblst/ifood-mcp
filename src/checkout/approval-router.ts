@@ -29,13 +29,11 @@ const STATUS_TEXT: Record<Approval["status"], string> = {
   failed: "falhou ao finalizar",
 };
 
-const opts = {
+const baseOpts = {
   title: "iFood MCP · Aprovar compra",
   scope: "MCP · Aprovação de compra",
-  footer: "A compra só é feita depois que você aprovar com Face ID ou PIN",
   passkeyScript: true,
 };
-const pkOpts = { ...opts, title: "iFood MCP · Passkeys", scope: "MCP · Face ID para aprovar compras" };
 
 function money(a: Approval, raw: number | undefined): string {
   if (raw === undefined) return "";
@@ -109,6 +107,17 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
   const router = Router();
   const form = express.urlencoded({ extended: false, limit: "4kb" });
   const json = express.json({ limit: "64kb" });
+  const pageOpts = () => ({
+    ...baseOpts,
+    footer: passkeys?.required
+      ? "A compra só é feita depois que você aprovar com Face ID"
+      : "A compra só é feita depois que você aprovar com Face ID ou PIN",
+  });
+  const pkPageOpts = () => ({
+    ...pageOpts(),
+    title: "iFood MCP · Passkeys",
+    scope: "MCP · Face ID para aprovar compras",
+  });
 
   router.use(sameOriginOnly);
 
@@ -118,7 +127,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
     const id = String(req.params.id);
     const a = ID_RE.test(id) ? guard.get(id) : undefined;
     if (!a) {
-      res.status(404).send(page(`<h1>Aprovação não encontrada</h1><p class="sub">O link é inválido ou expirou.</p>`, opts));
+      res.status(404).send(page(`<h1>Aprovação não encontrada</h1><p class="sub">O link é inválido ou expirou.</p>`, pageOpts()));
       return;
     }
     if (a.status !== "pending") {
@@ -128,7 +137,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
            ${a.reason ? `<p class="sub">${escapeHtml(a.reason)}</p>` : ""}
            ${a.status === "approved" ? alertBox("success", "Pode voltar para a conversa: o bot já pode finalizar o pedido.") : ""}
            ${renderSummary(a)}`,
-          opts
+          pageOpts()
         )
       );
       return;
@@ -162,7 +171,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
          <form method="post" action="/checkout/reject/${escapeHtml(a.id)}" style="margin-top:10px">
            <button class="btn secondary" type="submit"><span class="spinner"></span><span>Recusar</span></button>
          </form>`,
-        opts
+        pageOpts()
       )
     );
   });
@@ -171,7 +180,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
     const id = String(req.params.id);
     const pin = typeof req.body?.pin === "string" ? req.body.pin : "";
     if (!ID_RE.test(id)) {
-      res.status(404).send(page(`<h1>Aprovação não encontrada</h1>`, opts));
+      res.status(404).send(page(`<h1>Aprovação não encontrada</h1>`, pageOpts()));
       return;
     }
     const err = guard.approve(id, pin);
@@ -182,7 +191,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
         page(
           `<h1>Não aprovado</h1>${alertBox("error", err)}
            ${retry ? `<a class="footer-link" href="/checkout/approve/${escapeHtml(id)}">tentar novamente</a>` : ""}`,
-          opts
+          pageOpts()
         )
       );
       return;
@@ -193,7 +202,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
         `<h1>Compra autorizada ✅</h1>
          ${alertBox("success", `Você autorizou ${formatBRL(a.summary.expectedTotal)}. O bot já pode finalizar o pedido (vale por 10 minutos, uma única vez).`)}
          ${renderSummary(a)}`,
-        opts
+        pageOpts()
       )
     );
   });
@@ -202,7 +211,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
     const id = String(req.params.id);
     const err = ID_RE.test(id) ? guard.reject(id) : "Aprovação não encontrada.";
     res.status(err ? 400 : 200).send(
-      page(err ? `<h1>Erro</h1>${alertBox("error", err)}` : `<h1>Compra recusada</h1><p class="sub">Nada será cobrado.</p>`, opts)
+      page(err ? `<h1>Erro</h1>${alertBox("error", err)}` : `<h1>Compra recusada</h1><p class="sub">Nada será cobrado.</p>`, pageOpts())
     );
   });
 
@@ -263,7 +272,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
       .send(
         page(
           `<h1>Passkeys indisponíveis</h1><p class="sub">Configure <code>APPROVAL_PUBLIC_URL</code> com um endereço https (por exemplo, o do Tailscale) e reinicie o servidor.</p>`,
-          pkOpts
+          pkPageOpts()
         )
       );
   }
@@ -271,7 +280,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
   router.get("/checkout/passkeys", rateLimits.pages, noStore, (req, res) => {
     if (!passkeys) return unavailable(res);
     if (!guard.enabled) {
-      res.send(page(`<h1>Checkout desativado</h1><p class="sub">Configure o PIN com <code>npm run pin:set</code> primeiro.</p>`, pkOpts));
+      res.send(page(`<h1>Checkout desativado</h1><p class="sub">Configure o PIN com <code>npm run pin:set</code> primeiro.</p>`, pkPageOpts()));
       return;
     }
     const list = passkeys.list();
@@ -303,7 +312,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
          ${ok}
          ${list.length ? `<p class="sub">${list.length} passkey(s) cadastrada(s):</p>${items}` : ""}
          ${action}`,
-        pkOpts
+        pkPageOpts()
       )
     );
   });
@@ -311,7 +320,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
   router.post("/checkout/passkeys/pin", rateLimits.approvalPost, noStore, form, (req, res) => {
     if (!passkeys) return unavailable(res);
     if (passkeys.required) {
-      res.status(403).send(page(`<h1>Não permitido</h1>${alertBox("error", "Já existe passkey cadastrada: confirme com ela para adicionar outra.")}`, pkOpts));
+      res.status(403).send(page(`<h1>Não permitido</h1>${alertBox("error", "Já existe passkey cadastrada: confirme com ela para adicionar outra.")}`, pkPageOpts()));
       return;
     }
     const pin = typeof req.body?.pin === "string" ? req.body.pin : "";
@@ -319,7 +328,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
     if (err) {
       res
         .status(400)
-        .send(page(`<h1>Não autorizado</h1>${alertBox("error", err)}<a class="footer-link" href="/checkout/passkeys">tentar novamente</a>`, pkOpts));
+        .send(page(`<h1>Não autorizado</h1>${alertBox("error", err)}<a class="footer-link" href="/checkout/passkeys">tentar novamente</a>`, pkPageOpts()));
       return;
     }
     const ticket = passkeys.ticketFromPin();
@@ -329,7 +338,7 @@ export function createApprovalRouter(guard: CheckoutGuard, passkeys?: PasskeySer
         `<h1>Cadastrar Face ID</h1>
          <p class="sub">Toque no botão e confirme com Face ID. O iPhone guarda a passkey nas Senhas (Chaves do iCloud). Esta autorização vale 5 minutos.</p>
          ${passkeyButton(`data-mode="register" data-ticket="${escapeHtml(ticket)}"`, "Cadastrar Face ID")}`,
-        pkOpts
+        pkPageOpts()
       )
     );
   });
