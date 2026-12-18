@@ -116,7 +116,8 @@ Como funciona e quais são os limites:
 - **O login acompanha o Chrome:** o site do iFood renova o próprio login e troca o refresh token a cada renovação. Por isso, neste modo, o servidor nunca gasta o refresh token (isso deslogaria o site). Quando o acesso salvo vence, ele lê o login atual na aba do iFood (recarregando a aba, se preciso). Enquanto esse Chrome estiver logado no iFood, você não precisa logar de novo. Ele só aceita a mesma conta.
 - O botão só existe com o servidor em localhost (`PUBLIC_URL` e `HOST`) e só responde a pedidos feitos neste PC, direto, sem proxy no meio e pela própria página de login.
 - **Fica quieto quando o bot não está em uso:** o servidor só se conecta ao Chrome na primeira chamada ao iFood (não ao ligar) e não renova nada em segundo plano. Assim não aparecem "Permitir?" nem captcha à toa.
-- O servidor só se liga à aba que ele abriu. Ao desligar, ele deixa a aba dele em branco (e a reaproveita na próxima vez) e se desconecta, sem fechar o Chrome.
+- **Uma aba só, sempre a mesma:** o servidor só se liga à aba que ele abriu, nunca às suas outras abas (nem a uma aba do iFood que você abriu). Ele anota qual é a aba dele no arquivo `server-tab`, dentro da pasta do perfil (`IFOOD_BROWSER_ATTACH_DIR`, permissão 0600), assim que pega a aba. Ao reiniciar, ele volta para essa mesma aba, do jeito que ela estiver, **sem recarregar**: só recarrega se o cookie anti-bot tiver vencido. Por quê: cada aba nova do iFood carregada do zero faz a PerimeterX mostrar o "Pressione e segure" de novo, e o servidor em stdio quase sempre é encerrado à força (sem desligar direito), então antes ele abria uma aba nova a cada reinício. Se a aba anotada não existir mais (Chrome reiniciado, aba fechada), ele usa uma aba em branco ou abre uma, sem perguntar nada, e anota a nova.
+- Ao desligar (inclusive quando o cliente fecha o stdin ou manda SIGTERM/SIGINT no modo stdio), ele solta a aba, ainda no iFood, e se desconecta, sem fechar o Chrome.
 - Você aceita o risco: automatizar a sua conta pode ir contra os termos de uso do iFood.
 - **Alternativa não recomendada:** sem `IFOOD_BROWSER_ATTACH_DIR`, o servidor se liga ao seu Chrome do dia a dia (`~/.config/google-chrome`), pela opção `chrome://inspect/#remote-debugging`, do mesmo jeito. Funciona, mas expõe o navegador pessoal enquanto a opção estiver ligada.
 - Também existe `IFOOD_BROWSER_MODE=launch`, em que o próprio servidor abre o Chrome pelo Puppeteer. Nos nossos testes, a Cloudflare fica em loop de verificação nesse modo. Use o `ifood-chrome.sh`.
@@ -172,6 +173,8 @@ cp .env.example .env && chmod 600 .env
 # opcional: IFOOD_TOKEN_ENCRYPTION_KEY=$(openssl rand -hex 32) para guardar os tokens renovados (criptografados) entre reinícios
 # opcional: npm run pin:set para habilitar compras. A aprovação fica em http://127.0.0.1:3939/checkout/approve/<id>
 ```
+
+> **stdio com o Chrome do iFood (`IFOOD_TRANSPORT=browser`):** o login acompanha o Chrome, como no modo HTTP. O servidor nunca gasta o refresh token (isso deslogaria o site), então deixe `IFOOD_REFRESH_TOKEN` vazio. Quando o acesso vence, e no máximo uma vez por minuto enquanto ele vale, o servidor lê o login atual (token, `aDeviceId`, `aSessionId`) na aba do iFood dele e usa esses valores nos pedidos. Isso só acontece quando o bot usa o iFood, nunca em segundo plano. `IFOOD_ACCOUNT_ID` é obrigatório: só essa conta é aceita (se `ALLOWED_IFOOD_ACCOUNT_IDS` estiver preenchida, ela também vale). `IFOOD_ACCESS_TOKEN`, `IFOOD_DEVICE_ID` e `IFOOD_SESSION_ID` passam a ser opcionais. Se o Chrome estiver fechado ou deslogado, o bot recebe o motivo e o servidor usa o último acesso salvo enquanto ele valer.
 
 ##### Claude Desktop
 
