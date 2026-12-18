@@ -88,7 +88,7 @@ O anti-bot do iFood (Cloudflare e o captcha "Pressione e segure" da PerimeterX) 
 mkdir -p ~/.config/systemd/user
 sed "s#@REPO@#$PWD#" scripts/systemd/ifood-chrome.service > ~/.config/systemd/user/ifood-chrome.service
 systemctl --user daemon-reload
-systemctl --user start ifood-chrome   # só agora, para a configuração inicial
+scripts/ifood-chrome.sh               # só agora, para a configuração inicial (abre já no iFood)
 
 # 2. no .env
 IFOOD_TRANSPORT=browser
