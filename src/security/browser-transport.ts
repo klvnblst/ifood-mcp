@@ -19,8 +19,8 @@
  *  - "attach": connects to the user's own, already-open Chrome, through Chrome's
  *    official opt-in (chrome://inspect/#remote-debugging). Chrome asks the user
  *    "Allow remote debugging?" on every connection. Recommended instead: the
- *    iFood-only Chrome profile from scripts/ifood-chrome.sh (always open, own
- *    profile). Either way the server works in one tab of its own, only attaches
+ *    iFood-only Chrome profile from scripts/ifood-chrome.sh (opened when the bot
+ *    needs it, own profile). Either way the server works in one tab of its own, only attaches
  *    to that tab (never the user's other tabs), remembers it (server-tab, in the
  *    profile dir) and comes back to that same tab on the next start, still loaded,
  *    instead of opening another one: a fresh iFood tab is what triggers the
@@ -134,6 +134,12 @@ export interface BrowserTransportOptions {
   onHumanActionNeeded?: (notice: HumanActionNotice) => void;
   /** Tests only: a fake Chrome instead of puppeteer.connect. */
   connect?: (opts: ConnectOptions) => Promise<Browser>;
+  /** Tests only: instead of `systemctl --user start <startService>`. */
+  startChrome?: (service: string) => Promise<void>;
+  /** How long to wait for the iFood tab of a Chrome we just opened to show up (ms). */
+  openedTabTimeoutMs?: number;
+  /** How long an idle tab gets to renew its own anti-bot cookie before it is reloaded (ms). */
+  selfRenewTimeoutMs?: number;
 }
 
 /** File in the Chrome profile dir that remembers which tab is the server's (attach mode). */
@@ -237,10 +243,13 @@ export class BrowserTransport {
   private async attach(): Promise<Page> {
     const dir = this.attachDir();
     let endpoint = await reachableEndpoint(dir);
+    /** We opened this Chrome just now, so the iFood tab it came up with is ours to use. */
+    let openedNow = false;
     // Chrome closed: open it now (only because the bot needs iFood right now).
     if (!endpoint && this.opts.startService) {
       console.error(`[browser] iFood Chrome is closed: starting it (${this.opts.startService})`);
-      await startUserService(this.opts.startService);
+      await (this.opts.startChrome ?? startUserService)(this.opts.startService);
+      openedNow = true;
       const until = Date.now() + 30_000;
       while (!endpoint && Date.now() < until) {
         await new Promise((r) => setTimeout(r, 500));
@@ -263,11 +272,15 @@ export class BrowserTransport {
     const connectPromise = connectBrowser({
       browserWSEndpoint: endpoint,
       defaultViewport: null,
-      // Only ever attach to our own tab (the one remembered from the last run, or a blank
-      // one we open): never the user's other tabs, not even other iFood tabs. The window's
-      // own iFood tab stays free of automation, which is where a human passes Cloudflare's
-      // check and logs in.
-      targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank" || (!!mine && targetIdOf(t) === mine),
+      // Only ever attach to our own tab: the one remembered from the last run, the iFood tab
+      // of a Chrome we opened just now, or a blank one. Never the user's other tabs, not even
+      // other iFood tabs.
+      targetFilter: (t) =>
+        t.type() !== "page" ||
+        t.url() === "about:blank" ||
+        (!!mine && targetIdOf(t) === mine) ||
+        // (that tab has no URL yet while Chrome is starting)
+        (openedNow && (t.url() === "" || t.url().startsWith(HOME_ORIGIN + "/"))),
     });
     try {
       // Chrome holds the connection until the user clicks "Allow" in its dialog.
@@ -315,11 +328,19 @@ export class BrowserTransport {
       }
     });
     this.browser = browser;
-    // Our tab from the last run (at whatever URL it is), else a blank tab, else a new one.
+    // Our tab from the last run (at whatever URL it is), else the iFood tab Chrome was opened
+    // with (already loaded: another load is another chance of a captcha), else blank, else new.
     // Gone (Chrome restarted, tab closed)? Fall through quietly and remember the new one.
-    const pages = await browser.pages();
+    let pages = await browser.pages();
     const kept = mine ? pages.find((p) => targetIdOf(p.target()) === mine) : undefined;
-    const page = kept ?? pages.find((p) => p.url() === "about:blank") ?? (await browser.newPage());
+    const onIfood = () => pages.find((p) => p.url().startsWith(HOME_ORIGIN + "/"));
+    const until = Date.now() + (this.opts.openedTabTimeoutMs ?? 10_000);
+    while (openedNow && !kept && !onIfood() && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 250));
+      pages = await browser.pages();
+    }
+    const opened = openedNow && !kept ? onIfood() : undefined;
+    const page = kept ?? opened ?? pages.find((p) => p.url() === "about:blank") ?? (await browser.newPage());
     this.page = page;
     // Saved right away: the process is usually killed (stdio), so close() may never run.
     this.rememberTab(dir, page);
@@ -334,6 +355,13 @@ export class BrowserTransport {
       console.error("[browser] back in the server's iFood tab from the last run");
       this.freshUntil = 0;
       await this.waitUntilClear(page);
+    } else if (opened) {
+      // Chrome is still loading it: let that load finish instead of starting another one.
+      console.error("[browser] using the iFood tab Chrome was opened with");
+      this.freshUntil = 0;
+      await this.settle(page);
+      await this.waitUntilClear(page);
+      this.lastHomeAt = Date.now();
     } else {
       await this.goHome(page);
     }
@@ -408,11 +436,18 @@ export class BrowserTransport {
   }
 
   /**
-   * The tab has sat idle: if PerimeterX's cookie is about to run out, reload the page
-   * (its script renews the cookie) instead of sending a call that would be blocked.
+   * The tab has sat idle: make sure PerimeterX's cookie is good before sending a call that
+   * would be blocked. The open page renews it by itself every few minutes, so when it ran
+   * out (e.g. the PC was suspended) give the page a moment first; reload only if it doesn't.
    */
   private async ensureFresh(page: Page): Promise<void> {
-    const left = await this.pxCookieLeftMs(page);
+    let left = await this.pxCookieLeftMs(page);
+    const until = Date.now() + (this.opts.selfRenewTimeoutMs ?? 20_000);
+    while (left !== undefined && left <= 60_000 && Date.now() < until) {
+      if (await page.evaluate(pageShowsChallenge, CHALLENGE_RE.source).catch(() => false)) break; // a human is needed
+      await new Promise((r) => setTimeout(r, 500));
+      left = await this.pxCookieLeftMs(page);
+    }
     if (left !== undefined && left <= 60_000) {
       console.error("[browser] iFood anti-bot cookie expired: reloading the iFood tab before the call");
       await this.goHome(page);

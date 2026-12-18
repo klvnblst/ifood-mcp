@@ -17,9 +17,6 @@ PROFILE="${IFOOD_CHROME_PROFILE:-$HOME/.ifood-mcp/chrome-ifood}"
 # on "Um momento…". IFOOD_CHROME_PORT forces the flag anyway (e.g. for tests).
 PORT="${IFOOD_CHROME_PORT:-}"
 CHROME="${IFOOD_BROWSER_PATH:-/usr/bin/google-chrome}"
-# The systemd service sets about:blank: the server takes that blank tab and loads iFood in
-# it. Opening iFood here too would load it twice, and each load can bring up a captcha.
-URL="${IFOOD_CHROME_URL:-https://www.ifood.com.br/}"
 
 mkdir -p "$PROFILE"
 chmod 700 "$PROFILE"
@@ -33,4 +30,4 @@ exec "$CHROME" \
   --no-first-run \
   --no-default-browser-check \
   --class=ifood-mcp-chrome \
-  "$URL" "$@"
+  "https://www.ifood.com.br/" "$@"

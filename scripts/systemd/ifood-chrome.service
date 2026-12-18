@@ -10,8 +10,6 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-# One blank tab, which the server reuses: iFood is loaded once, not twice.
-Environment=IFOOD_CHROME_URL=about:blank
 ExecStart=@REPO@/scripts/ifood-chrome.sh
 # Closing the window leaves it closed; the server opens it again when the bot needs iFood.
 Restart=on-failure
