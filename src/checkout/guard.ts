@@ -101,6 +101,8 @@ type CartRecord = {
   requestedItems: RequestedItem[];
   /** iFood responses for this cart, oldest first (capped). */
   snapshots: unknown[];
+  /** Latest signature returned by iFood alongside cartResponse, when present. */
+  signature?: string;
   version: number;
   updatedAt: number;
 };
@@ -252,7 +254,30 @@ export function extractItems(root: unknown): ExtractedItem[] | undefined {
   });
 }
 
-/** Numeric total-like fields, walking objects only (never into item arrays). */
+const NON_ORDER_TOTAL_BRANCHES = new Set([
+  "delivery",
+  "deliveryfee",
+  "deliverymethod",
+  "shipping",
+  "freight",
+  "discount",
+  "discounts",
+  "coupon",
+  "coupons",
+  "voucher",
+  "vouchers",
+  "benefit",
+  "benefits",
+  "fee",
+  "fees",
+  "tax",
+  "taxes",
+  "tip",
+  "tips",
+  "change",
+]);
+
+/** Numeric total-like fields, walking objects only (never into item arrays or sub-fee branches). */
 export function findTotals(root: unknown, maxDepth = 4): { path: string; raw: number }[] {
   const out: { path: string; raw: number }[] = [];
   const walk = (node: unknown, path: string, depth: number) => {
@@ -263,14 +288,14 @@ export function findTotals(root: unknown, maxDepth = 4): { path: string; raw: nu
         const n = num(v);
         if (n !== undefined) out.push({ path: p, raw: n });
       }
-      if (isObj(v)) walk(v, p, depth + 1);
+      if (isObj(v) && !NON_ORDER_TOTAL_BRANCHES.has(k.toLowerCase())) walk(v, p, depth + 1);
     }
   };
   walk(root, "", 0);
   return out;
 }
 
-/** Sum of paymentSources.sources[].amount in a checkout payload, if present. */
+/** Sum of paymentSources.sources[].amount in a checkout payload, if present. Throws on negative values. */
 export function paymentAmount(payload: Record<string, unknown>): number | undefined {
   const ps = payload.paymentSources;
   const sources = isObj(ps) ? ps.sources : undefined;
@@ -281,6 +306,7 @@ export function paymentAmount(payload: Record<string, unknown>): number | undefi
     if (!isObj(s)) continue;
     const n = pick(s, ["amount", "value", "total"], num);
     if (n !== undefined) {
+      if (n < 0) throw new GuardError("paymentSources contém valor negativo; recusado por segurança.");
       sum += n;
       found = true;
     }
@@ -322,6 +348,10 @@ function describeAddress(a: unknown): string | undefined {
  */
 export function unwrapCart(resp: unknown): unknown {
   return isObj(resp) && isObj(resp.cartResponse) ? resp.cartResponse : resp;
+}
+
+function extractSignature(resp: unknown): string | undefined {
+  return isObj(resp) ? str(resp.signature) : undefined;
 }
 
 function findCartId(resp: unknown): string | undefined {
@@ -451,6 +481,7 @@ export class CheckoutGuard {
       delivery: isObj(args.delivery) ? args.delivery : undefined,
       requestedItems: normalizeRequested(args.items),
       snapshots: [response],
+      signature: extractSignature(rawResponse),
       version: 1,
       updatedAt: now(),
     };
@@ -472,6 +503,7 @@ export class CheckoutGuard {
         a.status = "invalidated";
         a.reason = "o carrinho foi alterado depois do pedido de aprovação";
         console.error(`[audit] approval_invalidated id=${a.id} cart=${cartId}`);
+        this.emit({ type: "decided", approval: a });
       }
     }
   }
@@ -484,6 +516,8 @@ export class CheckoutGuard {
       rec.snapshots.push(response);
       if (rec.snapshots.length > MAX_SNAPSHOTS) rec.snapshots.shift();
     }
+    const sig = extractSignature(rawResponse);
+    if (sig) rec.signature = sig;
     rec.updatedAt = now();
   }
 
@@ -560,6 +594,9 @@ export class CheckoutGuard {
     } else {
       cartObj = rec.snapshots[rec.snapshots.length - 1];
       payload.cartRequest = JSON.stringify(cartObj);
+    }
+    if (payload.signature === undefined && rec.signature) {
+      payload.signature = rec.signature;
     }
 
     const warnings: string[] = [];
@@ -640,6 +677,7 @@ export class CheckoutGuard {
       if (a.userKey === userKey && a.cartId === cartId && (a.status === "pending" || a.status === "approved")) {
         a.status = "invalidated";
         a.reason = "substituída por um novo pedido de aprovação";
+        this.emit({ type: "decided", approval: a });
       }
     }
 
@@ -708,6 +746,7 @@ export class CheckoutGuard {
       a.reason =
         a.status === "approved" ? "aprovada, mas o checkout não foi feito a tempo" : "prazo de aprovação esgotado";
       a.status = "expired";
+      this.emit({ type: "decided", approval: a });
     }
   }
 
@@ -820,6 +859,7 @@ export class CheckoutGuard {
     a.status = ok ? "succeeded" : "failed";
     a.result = info.slice(0, 500);
     console.error(`[audit] checkout_${ok ? "succeeded" : "failed"} id=${a.id} cart=${a.cartId}`);
+    this.emit({ type: "decided", approval: a });
   }
 
   /** Drop all state for a user (logout / revoke). */
@@ -829,6 +869,7 @@ export class CheckoutGuard {
       if (a.userKey === userKey && (a.status === "pending" || a.status === "approved")) {
         a.status = "invalidated";
         a.reason = "sessão encerrada";
+        this.emit({ type: "decided", approval: a });
       }
     }
   }

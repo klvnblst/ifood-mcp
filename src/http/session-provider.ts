@@ -126,6 +126,10 @@ export class SessionTokenProvider implements TokenProvider {
     return next.accessToken;
   }
 
+  onUnauthorized(): void {
+    lastSync.delete(this.userSub);
+  }
+
   async getValidToken(): Promise<{
     token: string | null;
     accountId: string;
@@ -143,8 +147,10 @@ export class SessionTokenProvider implements TokenProvider {
     }
 
     // Browser mode: keep in step with the login in Chrome (at most once a minute).
+    let syncedThisCall = false;
     if (cookieSource() && Date.now() - (lastSync.get(this.userSub) ?? 0) >= BROWSER_SYNC_MS) {
       lastSync.set(this.userSub, Date.now());
+      syncedThisCall = true;
       const synced = await this.refreshAccessToken();
       const now = this.store.get(this.userSub);
       if (synced && now) return { token: synced, accountId: now.accountId, deviceId: now.deviceId, sessionId: now.sessionId };
@@ -155,10 +161,13 @@ export class SessionTokenProvider implements TokenProvider {
       return { token: pair.accessToken, accountId: pair.accountId, deviceId: pair.deviceId, sessionId: pair.sessionId };
     }
 
-    const newToken = await this.refreshAccessToken();
-    const now = this.store.get(this.userSub) ?? pair;
-    if (newToken) {
-      return { token: newToken, accountId: now.accountId, deviceId: now.deviceId, sessionId: now.sessionId };
+    // Don't retry Chrome a second time back-to-back if the sync above just failed.
+    if (!syncedThisCall) {
+      const newToken = await this.refreshAccessToken();
+      const now = this.store.get(this.userSub) ?? pair;
+      if (newToken) {
+        return { token: newToken, accountId: now.accountId, deviceId: now.deviceId, sessionId: now.sessionId };
+      }
     }
 
     return {

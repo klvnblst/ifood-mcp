@@ -156,3 +156,20 @@ test("paced adapter: other errors pass through untouched", async () => {
   assert.equal(err.response.status, 403);
   assert.equal(calls.length, 1);
 });
+
+test("pacer: a default call does not wait behind an active search 429 cooldown", async () => {
+  const p = new RequestPacer({ searchGapMs: 100, defaultGapMs: 10, cooldownMs: 250, maxWaitMs: 5000 });
+  p.rateLimited("search", 0.25); // 250ms search cooldown
+  const order: string[] = [];
+  const searchPromise = p.run("search", async () => {
+    order.push("search");
+  });
+  const t0 = Date.now();
+  await p.run("default", async () => {
+    order.push("default");
+  });
+  const defaultMs = Date.now() - t0;
+  await searchPromise;
+  assert.deepEqual(order, ["default", "search"]);
+  assert.ok(defaultMs < 150, `default call took ${defaultMs}ms, should not wait for 250ms search cooldown`);
+});

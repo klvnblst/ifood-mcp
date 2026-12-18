@@ -184,6 +184,15 @@ export function parsePieces(name: string): { count: number; name: string } | und
   return undefined;
 }
 
+/** Total package size, taking multi-piece packs ("Kit 12 Sachês 100g" → 1.2kg) into account. */
+export function parseTotalSize(name: string, pieces = parsePieces(name)) {
+  const size = parseSize(name);
+  if (size && !size.multiplied && pieces && pieces.count > 1) {
+    return { ...size, label: `${pieces.count}x ${size.label}`, amount: size.amount * pieces.count, multiplied: true };
+  }
+  return size;
+}
+
 /**
  * True when the term is only an ingredient/flavour of another product:
  * "Morango com leite condensado", "Suspiro de leite condensado", "Bolo sabor chocolate".
@@ -237,11 +246,7 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
         const fee = dInfo ? toReais(dInfo.fee) : undefined;
         const tMin = dInfo?.timeMinMinutes, tMax = dInfo?.timeMaxMinutes;
         const pieces = parsePieces(node.name as string);
-        let size = parseSize(node.name as string);
-        // "Kit 12 Sachês 100g" = 12 × 100g: the size is per piece.
-        if (size && !size.multiplied && pieces && pieces.count > 1) {
-          size = { ...size, label: `${pieces.count}x ${size.label}`, amount: size.amount * pieces.count, multiplied: true };
-        }
+        const size = parseTotalSize(node.name as string, pieces);
         const offer: PriceOffer = {
           item: node.name as string,
           itemId: typeof node.id === "string" ? node.id : undefined,
@@ -305,7 +310,7 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
   for (const o of kept) {
     if (looksLikeOtherProduct(o.item, base)) o.otherProduct = true;
     if (wanted) {
-      const got = parseSize(o.item);
+      const got = parseTotalSize(o.item);
       o.sizeMatch = !!got && Math.abs(got.amount - wanted.amount) <= wanted.amount * 0.03;
     }
   }

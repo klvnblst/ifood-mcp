@@ -24,6 +24,8 @@
 
 import "dotenv/config";
 
+import { execFile } from "child_process";
+
 import express from "express";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -38,7 +40,7 @@ import {
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 
-import { toolDefinitions, executeTool } from "./index.js";
+import { toolDefinitions, executeTool, warnAboutPlaintextSecrets } from "./index.js";
 import { iFoodOAuthProvider } from "./http/provider.js";
 import { createLoginRouter } from "./http/login-router.js";
 import { SessionTokenProvider, startTokenRefreshLoop } from "./http/session-provider.js";
@@ -53,9 +55,10 @@ import {
 } from "./http/security.js";
 import { createApprovalRouter } from "./checkout/approval-router.js";
 import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
-import { persistenceFromEnv } from "./http/persist.js";
+import { persistenceFromEnv, type StatePersistence } from "./http/persist.js";
 import { IFOOD_TRANSPORT } from "./security/net.js";
-import { closeSharedBrowser } from "./security/browser-transport.js";
+import { browserTransportFromEnv, closeSharedBrowser } from "./security/browser-transport.js";
+import { ifoodSearchCache } from "./search/cache.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -75,12 +78,20 @@ const resourceUrl = new URL("/mcp", PUBLIC_URL);
 const approval = approvalSetupFromEnv(PUBLIC_URL);
 const guard = approval.guard;
 
+let persistence: StatePersistence | undefined;
+
 const provider = new iFoodOAuthProvider({
   issuerUrl,
   resourceUrl,
   loginPath: "/login",
   jwtSecret: JWT_SECRET,
-  onUserLogout: (sub) => guard.forgetUser(sub),
+  onUserLogout: (sub) => {
+    guard.forgetUser(sub);
+    ifoodSearchCache.clearUser(sub);
+  },
+  onTokenRotated: () => {
+    void persistence?.flush();
+  },
 });
 
 const toolMap = new Map(toolDefinitions.map((t) => [t.name, t]));
@@ -94,13 +105,18 @@ if (trustProxy !== undefined) app.set("trust proxy", trustProxy);
 app.use(securityHeaders({ https: issuerUrl.protocol === "https:" }));
 app.use(express.json({ limit: "1mb" }));
 
+const DEBUG_HTTP = process.env.DEBUG_HTTP === "1";
+
 app.use((req, _res, next) => {
   const bodyMethod = (req.body as { method?: string } | undefined)?.method;
-  console.log(
-    `[http] ${req.method} ${req.path}${typeof bodyMethod === "string" ? ` rpc=${bodyMethod.slice(0, 40)}` : ""}${
-      req.header("authorization") ? " auth=yes" : " auth=no"
-    }`
-  );
+  // Skip noisy keepalive pings from MCP clients unless DEBUG_HTTP=1.
+  if (DEBUG_HTTP || bodyMethod !== "ping") {
+    console.log(
+      `[http] ${req.method} ${req.path}${typeof bodyMethod === "string" ? ` rpc=${bodyMethod.slice(0, 40)}` : ""}${
+        req.header("authorization") ? " auth=yes" : " auth=no"
+      }`
+    );
+  }
   next();
 });
 
@@ -125,8 +141,34 @@ if (approval.separate) startApprovalServer(approval);
 else app.use(createApprovalRouter(guard, approval.passkeys));
 approval.telegram?.start();
 
+if (IFOOD_TRANSPORT === "browser") {
+  const lastDesktopNotice = new Map<string, number>();
+  browserTransportFromEnv().setHumanActionNotifier((notice) => {
+    void approval.telegram?.notifyOwner(`chrome:${notice.kind}`, notice.message);
+    if (process.platform === "linux" && process.env.DISPLAY) {
+      const now = Date.now();
+      if (now - (lastDesktopNotice.get(notice.kind) ?? 0) >= 120_000) {
+        lastDesktopNotice.set(notice.kind, now);
+        execFile("notify-send", ["-a", "iFood MCP", "iFood MCP", notice.message], { timeout: 3000 }, () => {});
+      }
+    }
+  });
+}
+
 app.get("/healthz", (_req, res) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    transport: IFOOD_TRANSPORT,
+    sessions: provider.userTokens.allIds().length,
+    searchCacheEntries: ifoodSearchCache.size,
+    chrome: IFOOD_TRANSPORT === "browser" ? browserTransportFromEnv().getStatus() : undefined,
+    telegram: approval.telegram?.getStatus(),
+    checkout: {
+      enabled: guard.enabled,
+      pinAllowed: guard.pinApprovalAllowed,
+      passkeys: approval.passkeys?.list().length ?? 0,
+    },
+  });
 });
 
 /* ----------------------------- MCP endpoint -------------------------- */
@@ -193,7 +235,8 @@ app.all("/mcp", bearerGuard, rateLimits.mcp, async (req, res) => {
 
 /* ------------------------ Saved login state --------------------------- */
 
-const persistence = persistenceFromEnv(provider);
+warnAboutPlaintextSecrets();
+persistence = persistenceFromEnv(provider);
 let restoredSessions = 0;
 if (persistence) {
   restoredSessions = await persistence.load();

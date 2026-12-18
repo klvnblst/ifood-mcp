@@ -24,19 +24,25 @@ import {
   MAIN_URL,
   WSLOJA_URL,
   ToolInputError,
+  clientPlatformHeaders,
   ifoodHttp,
   ifoodPacer,
   redactSecretString,
   redactSecrets,
   safePathSegment,
 } from "./security/net.js";
-import { bucketFor } from "./security/pacer.js";
+import { bucketFor, isRetryable } from "./security/pacer.js";
 import { EncryptedJsonFile } from "./security/secure-file.js";
 import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError } from "./checkout/guard.js";
 import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
-import { MAX_BRANDS, comparePrices, searchTermsFor } from "./search/compare.js";
+import { MAX_BRANDS, comparePrices, searchTermsFor, splitSize } from "./search/compare.js";
+import { ifoodSearchCache } from "./search/cache.js";
+import { compactMerchantCatalog, compactSearchResults } from "./search/compact.js";
 import { compactPaymentMethods } from "./payment-methods.js";
+import { ALLOWED_ACCOUNT_IDS, isAccountAllowed } from "./http/security.js";
+import { browserTransportFromEnv, releaseBrowserOnExit } from "./security/browser-transport.js";
+import { browserSessionMessage, readBrowserSession, type IfoodCookieSource } from "./security/browser-session.js";
 
 export { MAIN_URL };
 
@@ -74,6 +80,8 @@ export interface TokenProvider {
     sessionId?: string;
     error?: string;
   }>;
+  /** Optional hint after a 401 so browser-backed providers force a fresh cookie read. */
+  onUnauthorized?(): void;
 }
 
 /** Per-call context: who is calling and the checkout guard that protects their money. */
@@ -97,14 +105,9 @@ function getDefaultHeaders(opts: {
     accept: "application/json, text/plain, */*",
     "accept-language": "pt-BR,pt;q=1",
     account_id: accountId,
-    app_version: "9.141.4",
-    browser: "Mac OS",
+    ...clientPlatformHeaders(),
     "cache-control": "no-cache, no-store",
-    platform: "Desktop",
-    "user-agent":
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
     "x-client-application-key": clientKey,
-    "x-device-model": "Macintosh Brave",
     "x-ifood-device-id": deviceId,
     "x-ifood-session-id": sessionId,
     "x-ifood-user-id": accountId,
@@ -113,7 +116,8 @@ function getDefaultHeaders(opts: {
 
 /* ------------------------- stdio token provider -------------------------- */
 
-type StoredPair = { accessToken: string; refreshToken: string };
+/** deviceId/sessionId: only in browser mode (the ids of the Chrome page); older files lack them. */
+type StoredPair = { accessToken: string; refreshToken: string; deviceId?: string; sessionId?: string };
 
 /** Where stdio mode keeps refreshed tokens — encrypted, never plaintext. */
 const TOKEN_FILE = process.env.IFOOD_TOKEN_FILE || join(homedir(), ".ifood-mcp", "tokens.enc");
@@ -121,15 +125,53 @@ const TOKEN_FILE = process.env.IFOOD_TOKEN_FILE || join(homedir(), ".ifood-mcp",
 const LEGACY_TOKEN_FILE = join(homedir(), ".ifood-tokens.json");
 
 /**
+ * Browser mode: how often a tool call re-reads the login in Chrome even while the
+ * saved token is still valid (same as BROWSER_SYNC_MS in http/session-provider.ts).
+ * Calls must carry the same token, device and session ids as the page they are
+ * sent from, or iFood answers with empty results and rate limits.
+ */
+const BROWSER_SYNC_MS = 60_000;
+
+const stdioCookieSource = (): IfoodCookieSource | undefined =>
+  IFOOD_TRANSPORT === "browser" ? browserTransportFromEnv() : undefined;
+let cookieSource: () => IfoodCookieSource | undefined = stdioCookieSource;
+
+/** Tests only: where stdio browser-mode sessions are read from (undefined = direct mode). */
+export function setStdioCookieSourceForTests(src: (() => IfoodCookieSource | undefined) | undefined): void {
+  cookieSource = src ?? stdioCookieSource;
+}
+
+/**
+ * Accounts stdio mode accepts from Chrome: ALLOWED_IFOOD_ACCOUNT_IDS when it is
+ * set (as in HTTP mode), otherwise only IFOOD_ACCOUNT_ID, the account this server
+ * is configured for. Neither set = nobody.
+ */
+function stdioAccountAllowed(accountId: string): boolean {
+  if (ALLOWED_ACCOUNT_IDS.size) return isAccountAllowed(accountId);
+  const own = process.env.IFOOD_ACCOUNT_ID;
+  return !!own && own.toLowerCase() === accountId.toLowerCase();
+}
+
+/**
  * stdio-mode tokens: from env (IFOOD_ACCESS_TOKEN / IFOOD_REFRESH_TOKEN),
  * refreshed automatically. Refreshed pairs are persisted only when
  * IFOOD_TOKEN_ENCRYPTION_KEY is set, and only encrypted (AES-256-GCM, 0600).
+ *
+ * Browser mode (IFOOD_TRANSPORT=browser) never spends the refresh token, which
+ * would log the iFood website out: like HTTP mode, it follows the login the
+ * website renews by itself, read from the server's own iFood tab. Only when a
+ * tool call needs it, never in the background (touching the idle tab brings
+ * up iFood's captchas).
  */
 export class EnvTokenProvider implements TokenProvider {
   private pair?: StoredPair;
   private loaded = false;
   private refreshing?: Promise<void>;
   private readonly file?: EncryptedJsonFile<StoredPair>;
+  /** Browser mode: one Chrome read at a time, when it was last read, and why it last failed. */
+  private syncing?: Promise<void>;
+  private lastSync = 0;
+  private lastFailure?: string;
 
   constructor() {
     const key = process.env.IFOOD_TOKEN_ENCRYPTION_KEY;
@@ -148,9 +190,17 @@ export class EnvTokenProvider implements TokenProvider {
     this.pair = stored && jwtExp(stored.accessToken) > jwtExp(env.accessToken) ? stored : env;
   }
 
-  async getValidToken(): Promise<{ token: string | null; accountId: string; error?: string }> {
+  async getValidToken(): Promise<{
+    token: string | null;
+    accountId: string;
+    deviceId?: string;
+    sessionId?: string;
+    error?: string;
+  }> {
     await this.load();
     const accountId = process.env.IFOOD_ACCOUNT_ID || "";
+    const source = cookieSource();
+    if (source) return this.fromChrome(source, accountId);
     if (this.pair && isExpired(this.pair.accessToken) && this.pair.refreshToken) {
       this.refreshing ??= this.refresh().finally(() => (this.refreshing = undefined));
       await this.refreshing;
@@ -168,6 +218,58 @@ export class EnvTokenProvider implements TokenProvider {
     this.pair = next;
     if (this.file) {
       await this.file.write(next).catch((e) => console.error(`[ifood-mcp] could not save tokens: ${(e as Error).message}`));
+    }
+  }
+
+  /** iFood refused the token: in browser mode, read Chrome again on the next call. */
+  onUnauthorized(): void {
+    this.lastSync = 0;
+  }
+
+  private async fromChrome(source: IfoodCookieSource, accountId: string) {
+    // Read Chrome when the saved token is unusable, and at most once a minute otherwise.
+    if (isExpired(this.pair?.accessToken) || Date.now() - this.lastSync >= BROWSER_SYNC_MS) {
+      this.lastSync = Date.now();
+      this.syncing ??= this.syncFromChrome(source, accountId).finally(() => (this.syncing = undefined));
+      await this.syncing;
+    }
+    // Couldn't read Chrome: a still-valid saved token keeps working; the reason is kept.
+    const p = this.pair;
+    if (p?.accessToken && !isExpired(p.accessToken)) {
+      return { token: p.accessToken, accountId, deviceId: p.deviceId, sessionId: p.sessionId };
+    }
+    const why = this.lastFailure ?? "Abra www.ifood.com.br no Chrome do iFood e entre na sua conta.";
+    return {
+      token: null,
+      accountId,
+      error: p?.accessToken
+        ? `O login do iFood expirou e não consegui renová-lo. ${why}`
+        : `Não consegui pegar o login do iFood no Chrome. ${why}`,
+    };
+  }
+
+  private async syncFromChrome(source: IfoodCookieSource, accountId: string) {
+    const r = await readBrowserSession(source, { expectAccount: accountId || undefined, isAllowed: stdioAccountAllowed });
+    if (!r.ok) {
+      const msg = browserSessionMessage(r);
+      if (msg !== this.lastFailure) console.error(`[ifood-mcp] could not read the iFood login from Chrome: ${msg}`);
+      this.lastFailure = msg;
+      return;
+    }
+    if (this.lastFailure) console.error("[ifood-mcp] iFood login read from Chrome again");
+    this.lastFailure = undefined;
+    const s = r.session;
+    const prev = this.pair;
+    if (prev && s.accessToken === prev.accessToken && s.deviceId === prev.deviceId && s.sessionId === prev.sessionId) return;
+    // Chrome's refresh token is deliberately not kept: spending it anywhere would log the website out.
+    this.pair = {
+      accessToken: s.accessToken,
+      refreshToken: prev?.refreshToken ?? "",
+      deviceId: s.deviceId || prev?.deviceId,
+      sessionId: s.sessionId || prev?.sessionId,
+    };
+    if (this.file) {
+      await this.file.write(this.pair).catch((e) => console.error(`[ifood-mcp] could not save tokens: ${(e as Error).message}`));
     }
   }
 }
@@ -391,15 +493,18 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_search",
     description:
-      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). To find the cheapest product, prefer ifood_compare_prices. The 'available' flag on items in search results is unreliable (often false for items in stock): check with ifood_item_detail.",
+      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). Results are compacted by default (pass compact: false for raw JSON) and cached briefly (pass noCache: true to force fresh). To find the cheapest product, prefer ifood_compare_prices. Always verify item stock with ifood_item_detail.",
     inputSchema: {
       type: "object",
       properties: {
         term: { type: "string", description: "Search query, e.g. 'pizza', 'açaí', 'leite condensado'" },
         latitude: { type: "number", description: "Delivery latitude" },
         longitude: { type: "number", description: "Delivery longitude" },
-        size: { type: "number", description: "Number of results to return (default 20)" },
+        size: { type: "number", description: "Number of results to ask iFood for (default 20)" },
         tab: { type: "string", enum: ["merchants", "items"], description: "merchants (default) or items" },
+        limit: { type: "number", description: "Max results in compact output (default 25, max 100)" },
+        compact: { type: "boolean", description: "Return compact list without banner/tracking bloat (default true)" },
+        noCache: { type: "boolean", description: "Bypass short-lived search cache (default false)" },
       },
       required: ["term", "latitude", "longitude"],
     },
@@ -409,6 +514,12 @@ export const toolDefinitions: McpToolDefinition[] = [
     queryParams: ["term", "latitude", "longitude", "size"],
     bodyUnwrap: "_searchBody",
     requiresAuth: true,
+    transform: (data, args) =>
+      compactSearchResults(data, {
+        tab: typeof args.tab === "string" ? args.tab : undefined,
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+        compact: args.compact !== false,
+      }),
   },
   {
     name: "ifood_compare_prices",
@@ -437,6 +548,7 @@ export const toolDefinitions: McpToolDefinition[] = [
         match: { type: "string", enum: ["all", "any"], description: "all (default): name must contain every word of term; any: no name filter" },
         limit: { type: "number", description: "Max offers to return (default 15, max 100)" },
         size: { type: "number", description: "How many search results to ask iFood for (default 40, max 100)" },
+        noCache: { type: "boolean", description: "Bypass short-lived search cache (default false)" },
       },
       required: ["term", "latitude", "longitude"],
     },
@@ -597,13 +709,18 @@ export const toolDefinitions: McpToolDefinition[] = [
   },
   {
     name: "ifood_merchant_catalog",
-    description: "Get a merchant's full food catalog with items, prices, add-ons and categories.",
+    description:
+      "Get a merchant's food catalog with items, prices and categories. Compacted by default to avoid context blowup; pass query or category to filter large menus, or compact: false for the full raw iFood payload.",
     inputSchema: {
       type: "object",
       properties: {
         merchantId: { type: "string", description: "Merchant UUID" },
         latitude: { type: "number", description: "Delivery latitude" },
         longitude: { type: "number", description: "Delivery longitude" },
+        query: { type: "string", description: "Optional substring filter on item/category name or details" },
+        category: { type: "string", description: "Optional substring filter on category name" },
+        limit: { type: "number", description: "Max items in compact output (default 60, max 200)" },
+        compact: { type: "boolean", description: "Return compact menu without image/tracking bloat (default true)" },
       },
       required: ["merchantId"],
     },
@@ -613,6 +730,13 @@ export const toolDefinitions: McpToolDefinition[] = [
     pathParams: ["merchantId"],
     queryParams: ["latitude", "longitude"],
     requiresAuth: true,
+    transform: (data, args) =>
+      compactMerchantCatalog(data, {
+        query: typeof args.query === "string" ? args.query : undefined,
+        category: typeof args.category === "string" ? args.category : undefined,
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+        compact: args.compact !== false,
+      }),
   },
 
   // ─── Payment Methods ─────────────────────────────────────────────────────────
@@ -834,7 +958,7 @@ export const toolDefinitions: McpToolDefinition[] = [
         checkoutPayload: {
           type: "object",
           description:
-            "Checkout payload: { paymentSources: { sources, contextInfo }, signature, cartRequest? }. Omit cartRequest to let the server attach the latest iFood cart response.",
+            "Checkout payload: { paymentSources: { sources, contextInfo }, signature?, cartRequest? }. Omit cartRequest (and signature, when iFood returned it with the cart) to let the server attach them automatically.",
         },
       },
       required: ["cartId", "expectedItems", "expectedTotal", "checkoutPayload"],
@@ -907,6 +1031,8 @@ function buildQuery(
     if (!params.size) params.size = "20";
   }
   if (def.name === "ifood_compare_prices") {
+    // Strip package size from what we send to iFood (matching happens on our side).
+    params.term = splitSize(String(args.term ?? "")).base;
     params.alias = "SEARCH_RESULTS_ITEM_TAB_GLOBAL";
     params.channel = "IFOOD";
     const n = Number(params.size);
@@ -1045,11 +1171,6 @@ export async function executeTool(
     return textResult(error ?? "Not authenticated.", true);
   }
 
-  // A cart change voids any approval for that cart — before we even try it.
-  if (def.mutatesCart && ctx?.guard && typeof args.cartId === "string") {
-    ctx.guard.cartWillChange(ctx.userKey, args.cartId);
-  }
-
   const headers: Record<string, string> = {
     ...getDefaultHeaders({ accountId, deviceId, sessionId }),
     "content-type": "application/json",
@@ -1076,7 +1197,7 @@ export async function executeTool(
   if (def.name === "ifood_search" || def.name === "ifood_compare_prices") {
     headers["country"] = "BR";
     headers["origin"] = "https://www.ifood.com.br";
-    headers["referer"] = `https://www.ifood.com.br/busca?q=${encodeURIComponent(String(args.term ?? ""))}`;
+    headers["referer"] = `https://www.ifood.com.br/busca?q=${encodeURIComponent(query.term ?? String(args.term ?? ""))}`;
   }
 
   const config: AxiosRequestConfig = { method: def.method, url, headers };
@@ -1119,22 +1240,93 @@ export async function executeTool(
     }
   }
 
+  // A cart change voids any approval for that cart — right before sending, after local validation passes.
+  if (def.mutatesCart && ctx?.guard && typeof args.cartId === "string") {
+    ctx.guard.cartWillChange(ctx.userKey, args.cartId);
+  }
+
+  const useSearchCache =
+    !!ctx?.userKey && args.noCache !== true && (def.name === "ifood_search" || def.name === "ifood_compare_prices");
+  let currentToken = token;
+
+  const requestWithAuthRetry = async (reqConfig: AxiosRequestConfig) => {
+    try {
+      return await ifoodHttp.request(reqConfig);
+    } catch (e) {
+      const ax = e as AxiosError;
+      if (ax.response?.status === 401 && def.requiresAuth) {
+        tokenProvider.onUnauthorized?.();
+        if (!approvalId && isRetryable(def.method, url)) {
+          const fresh = await tokenProvider.getValidToken();
+          if (fresh.token && fresh.token !== currentToken) {
+            currentToken = fresh.token;
+            const retryHeaders: Record<string, string> = {
+              ...(reqConfig.headers as Record<string, string>),
+              ...getDefaultHeaders({ accountId: fresh.accountId, deviceId: fresh.deviceId, sessionId: fresh.sessionId }),
+              authorization: `Bearer ${fresh.token}`,
+            };
+            return await ifoodHttp.request({ ...reqConfig, headers: retryHeaders });
+          }
+        }
+      }
+      throw e;
+    }
+  };
+
+  const fetchSearchTerm = async (term: string) => {
+    const reqConfig: AxiosRequestConfig =
+      term === query.term
+        ? config
+        : {
+            ...config,
+            params: { ...config.params, term },
+            headers: { ...headers, referer: `https://www.ifood.com.br/busca?q=${encodeURIComponent(term)}` },
+          };
+    if (useSearchCache) {
+      const cacheKey = ifoodSearchCache.key({
+        userKey: ctx!.userKey,
+        alias: query.alias ?? "",
+        term,
+        latitude: query.latitude,
+        longitude: query.longitude,
+        size: query.size,
+      });
+      const cached = ifoodSearchCache.get(cacheKey);
+      if (cached !== undefined) return { status: 200, data: cached, fromCache: true };
+      const r = await requestWithAuthRetry(reqConfig);
+      ifoodSearchCache.set(cacheKey, r.data);
+      return { status: r.status, data: r.data, fromCache: false };
+    }
+    const r = await requestWithAuthRetry(reqConfig);
+    return { status: r.status, data: r.data, fromCache: false };
+  };
+
   try {
-    const res = await ifoodHttp.request(config);
-    let data: unknown = res.data;
+    let resStatus = 200;
+    let resData: unknown;
+    let cacheHits = 0;
+
+    if (def.name === "ifood_search" || def.name === "ifood_compare_prices") {
+      const first = await fetchSearchTerm(query.term ?? String(args.term ?? ""));
+      resStatus = first.status;
+      resData = first.data;
+      if (first.fromCache) cacheHits++;
+    } else {
+      const res = await requestWithAuthRetry(config);
+      resStatus = res.status;
+      resData = res.data;
+    }
+    let data: unknown = resData;
 
     // Price comparison with brands: one extra search per "<term> <brand>", merged.
     if (def.name === "ifood_compare_prices") {
       const extraTerms = searchTermsFor(String(args.term ?? ""), args.brands).slice(1);
       if (extraTerms.length) {
-        const pages: unknown[] = [res.data];
+        const pages: unknown[] = [resData];
         for (const t of extraTerms) {
           try {
-            const r = await ifoodHttp.request({
-              ...config,
-              params: { ...config.params, term: t },
-              headers: { ...headers, referer: `https://www.ifood.com.br/busca?q=${encodeURIComponent(t)}` },
-            });
+            const r = await fetchSearchTerm(t);
+            if (r.fromCache) cacheHits++;
             pages.push(r.data);
           } catch (e) {
             // One brand failing shouldn't sink the whole comparison, but after a
@@ -1148,17 +1340,19 @@ export async function executeTool(
     }
 
     if (ctx?.guard) {
-      if (def.name === "ifood_cart_create") ctx.guard.recordCartCreate(ctx.userKey, args, res.data);
+      if (def.name === "ifood_cart_create") ctx.guard.recordCartCreate(ctx.userKey, args, resData);
       else if (def.mutatesCart && typeof args.cartId === "string") {
-        ctx.guard.recordCartUpdate(ctx.userKey, args.cartId, res.data);
+        ctx.guard.recordCartUpdate(ctx.userKey, args.cartId, resData);
       }
-      if (approvalId) ctx.guard.markResult(approvalId, true, `HTTP ${res.status}`);
+      if (approvalId) ctx.guard.markResult(approvalId, true, `HTTP ${resStatus}`);
     }
 
     const out = def.transform ? def.transform(data, args) : data;
     if (def.name === "ifood_compare_prices" && out && typeof out === "object") {
       const o = out as { searchedTerms?: unknown[]; totalFound?: number; matched?: number };
-      console.error(`[ifood-mcp] compare_prices: ${o.searchedTerms?.length ?? 1} search(es), iFood returned ${o.totalFound} items, ${o.matched} matched the name`);
+      console.error(
+        `[ifood-mcp] compare_prices: ${o.searchedTerms?.length ?? 1} search(es)${cacheHits ? ` (${cacheHits} cached)` : ""}, iFood returned ${o.totalFound} items, ${o.matched} matched the name`
+      );
     }
     return textResult(JSON.stringify(redactSecrets(out), null, 2));
   } catch (err) {
@@ -1272,7 +1466,7 @@ server.setRequestHandler(
   }
 );
 
-function warnAboutPlaintextSecrets() {
+export function warnAboutPlaintextSecrets() {
   if (existsSync(LEGACY_TOKEN_FILE)) {
     console.error(
       `[ifood-mcp] WARNING: ${LEGACY_TOKEN_FILE} holds an iFood token in PLAINTEXT (written by an older version). Delete it.`
@@ -1299,6 +1493,8 @@ export async function main() {
 
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
+  // The client ends stdio servers by closing stdin or killing them: let go of the iFood tab then.
+  releaseBrowserOnExit();
 }
 
 const isEntrypoint = (() => {

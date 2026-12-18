@@ -280,3 +280,62 @@ test("iFood's wrapped reply { cartResponse, signature }: cart is found and cartR
     /não é R\$/
   );
 });
+
+test("guard auto-attaches server-recorded signature when omitted and rejects negative payment amounts", () => {
+  const g = setup({ cartResponse: cartResponse(), signature: "sig-from-ifood" });
+  const a = g.requestApproval(USER, {
+    cartId: "cart-1",
+    checkoutPayload: { paymentSources: { sources: [{ type: "PIX", amount: 62.9 }] } },
+    expectedItems,
+    expectedTotal: 62.9,
+  });
+  assert.equal(a.payload.signature, "sig-from-ifood");
+
+  assert.throws(
+    () =>
+      g.requestApproval(USER, {
+        cartId: "cart-1",
+        checkoutPayload: { paymentSources: { sources: [{ type: "CREDIT", amount: -10 }, { type: "PIX", amount: 72.9 }] } },
+        expectedItems,
+        expectedTotal: 62.9,
+      }),
+    /valor negativo/
+  );
+});
+
+test("findTotals ignores nested delivery/discount branches so sub-totals cannot impersonate grand total", () => {
+  const totals = findTotals({
+    delivery: { total: 10 },
+    discount: { total: 5 },
+    summary: { totalValue: { value: 62.9 } },
+    total: 62.9,
+  });
+  assert.deepEqual(
+    totals.map((t) => t.path),
+    ["summary.totalValue", "total"]
+  );
+});
+
+test("guard emits decided events on invalidation, superseding, expiry, checkout result, and logout", () => {
+  const events: { type: string; id: string; status: string }[] = [];
+  const g = new CheckoutGuard({ approvalBaseUrl: "x", pin: PIN, pendingTtlSec: 60 });
+  g.onEvent((e) => events.push({ type: e.type, id: e.approval.id, status: e.approval.status }));
+  g.recordCartCreate(USER, createArgs, cartResponse());
+
+  const a1 = g.requestApproval(USER, { cartId: "cart-1", checkoutPayload: payload(), expectedItems, expectedTotal: 62.9 });
+  const a2 = g.requestApproval(USER, { cartId: "cart-1", checkoutPayload: payload(), expectedItems, expectedTotal: 62.9 });
+  assert.ok(events.some((e) => e.type === "decided" && e.id === a1.id && e.status === "invalidated"));
+
+  g.cartWillChange(USER, "cart-1");
+  assert.ok(events.some((e) => e.type === "decided" && e.id === a2.id && e.status === "invalidated"));
+
+  const a3 = g.requestApproval(USER, { cartId: "cart-1", checkoutPayload: payload(), expectedItems, expectedTotal: 62.9 });
+  assert.equal(g.approve(a3.id, PIN), null);
+  g.consume(USER, a3.id);
+  g.markResult(a3.id, true, "HTTP 200");
+  assert.ok(events.some((e) => e.type === "decided" && e.id === a3.id && e.status === "succeeded"));
+
+  const a4 = g.requestApproval(USER, { cartId: "cart-1", checkoutPayload: payload(), expectedItems, expectedTotal: 62.9 });
+  g.forgetUser(USER);
+  assert.ok(events.some((e) => e.type === "decided" && e.id === a4.id && e.status === "invalidated"));
+});

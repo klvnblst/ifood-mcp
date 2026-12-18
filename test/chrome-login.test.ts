@@ -179,14 +179,49 @@ test("renewal never switches accounts: Chrome on another account leaves the sess
   setCookieSourceForTests(undefined);
 });
 
-test("renewal with Chrome closed: says so instead of a bare 'expired'", async () => {
+test("renewal with Chrome closed: says so instead of a bare 'expired', and only tries Chrome once", async () => {
   const store = new UserTokenStore();
   store.set(OWNER, { accessToken: jwt(OWNER, -60), refreshToken: "r", accountId: OWNER, deviceId: "d0", sessionId: "s0" });
-  setCookieSourceForTests(() => fakeChrome([new Error("connect ECONNREFUSED")]));
+  const chrome = fakeChrome([new Error("connect ECONNREFUSED")]);
+  setCookieSourceForTests(() => chrome);
   const t = await new SessionTokenProvider(OWNER, store).getValidToken();
   assert.equal(t.token, null);
   assert.match(t.error ?? "", /Chrome/);
+  assert.equal(chrome.calls.length, 1, "must not retry Chrome twice in a single getValidToken call");
   setCookieSourceForTests(undefined);
+});
+
+test("logged-out Chrome (no auth cookies) skips redundant reload; refresh-only cookie still reloads", async () => {
+  const loggedOut = fakeChrome([[{ name: "_ga", value: "1" }], jar(OWNER)]);
+  const r1 = await readBrowserSession(loggedOut);
+  assert.equal(r1.ok === false && r1.reason, "logged-out");
+  assert.deepEqual(loggedOut.calls, [{ reload: false }], "must not reload when completely logged out");
+
+  const refreshOnly = fakeChrome([[{ name: "aRefreshToken", value: "opaque-refresh" }], jar(OWNER)]);
+  const r2 = await readBrowserSession(refreshOnly);
+  assert.equal(r2.ok, true);
+  assert.deepEqual(refreshOnly.calls, [{ reload: false }, { reload: true }]);
+});
+
+test("OAuth refresh token grace window handles immediate same-client retry without locking out client", async () => {
+  const p = new iFoodOAuthProvider({
+    issuerUrl: new URL("http://localhost:3000"),
+    resourceUrl: new URL("http://localhost:3000/mcp"),
+    loginPath: "/login",
+    jwtSecret: new Uint8Array(32).fill(9),
+  });
+  const c1 = await p.clientsStore.registerClient({ redirect_uris: ["http://localhost:1234/cb"], client_name: "C1" } as never);
+  const c2 = await p.clientsStore.registerClient({ redirect_uris: ["http://localhost:1234/cb"], client_name: "C2" } as never);
+  p.userTokens.set(OWNER, { accessToken: jwt(OWNER, 3600), refreshToken: "r", accountId: OWNER, deviceId: "d", sessionId: "s" });
+  const rt = p.refreshTokens.create({ clientId: c1.client_id, userSub: OWNER, scopes: ["mcp:tools"] });
+
+  const first = await p.exchangeRefreshToken(c1, rt.refreshToken);
+  const retry = await p.exchangeRefreshToken(c1, rt.refreshToken);
+  assert.equal(retry.access_token, first.access_token);
+  assert.equal(retry.refresh_token, first.refresh_token);
+
+  // Another client presenting the rotated token is still refused
+  await assert.rejects(() => p.exchangeRefreshToken(c2, rt.refreshToken), /invalid or expired/);
 });
 
 /* ------------------------- login page and route ------------------------- */

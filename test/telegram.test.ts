@@ -127,7 +127,7 @@ test("env parsing: token format, numeric ids, mode", () => {
   assert.equal(telegramConfigFromEnv({}), undefined);
   assert.throws(() => telegramConfigFromEnv({ TELEGRAM_APPROVAL_BOT_TOKEN: "nope" }), /bot token/);
   assert.throws(
-    () => telegramConfigFromEnv({ TELEGRAM_APPROVAL_BOT_TOKEN: FAKE_TOKEN, TELEGRAM_APPROVAL_USER_IDS: "@kelvyn" }),
+    () => telegramConfigFromEnv({ TELEGRAM_APPROVAL_BOT_TOKEN: FAKE_TOKEN, TELEGRAM_APPROVAL_USER_IDS: "@usuario" }),
     /not a Telegram user id/
   );
   assert.throws(() => telegramConfigFromEnv({ TELEGRAM_APPROVAL_BOT_TOKEN: FAKE_TOKEN, TELEGRAM_APPROVAL_MODE: "auto" }));
@@ -238,6 +238,32 @@ test("setup mode: with no allowed ids, the bot tells you your id and approves no
     newApproval(g);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(calls.slice(before).filter((c) => c.method === "sendMessage").length, 0);
+  } finally {
+    t.stop();
+  }
+});
+
+test("cart invalidation and checkout completion update the Telegram message; notifyOwner is rate-limited", async () => {
+  const g = makeGuard();
+  const t = start(g);
+  try {
+    const a1 = newApproval(g);
+    await waitFor(() => !!sentFor(a1.id), "first approval message");
+    g.cartWillChange("u", a1.cartId);
+    await waitFor(() => calls.some((c) => c.method === "editMessageText" && /Cancelada:/.test(c.body.text)), "invalidation edit");
+
+    const a2 = newApproval(g);
+    await waitFor(() => !!sentFor(a2.id), "second approval message");
+    assert.equal(g.approveVerified(a2.id, "passkey"), null);
+    g.consume("u", a2.id);
+    g.markResult(a2.id, true, "HTTP 200");
+    await waitFor(() => calls.some((c) => c.method === "editMessageText" && /Pedido realizado!/.test(c.body.text)), "succeeded edit");
+
+    const before = calls.filter((c) => c.method === "sendMessage").length;
+    await t.notifyOwner("chrome:allow-debug", "Clique em Permitir", 60_000);
+    await t.notifyOwner("chrome:allow-debug", "Clique em Permitir", 60_000);
+    const after = calls.filter((c) => c.method === "sendMessage").length;
+    assert.equal(after - before, 1, "duplicate notice within minGapMs must be deduplicated");
   } finally {
     t.stop();
   }

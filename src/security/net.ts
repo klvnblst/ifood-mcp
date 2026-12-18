@@ -175,6 +175,30 @@ export function pacedAdapter(inner: AxiosAdapter, pacer: RequestPacer = ifoodPac
   };
 }
 
+/**
+ * Platform/browser headers aligned with the host OS (avoids sending "Mac OS" /
+ * "Macintosh Brave" from Linux Google Chrome). Overridable via env if needed.
+ */
+export function clientPlatformHeaders(): Record<string, string> {
+  const isMac = process.platform === "darwin";
+  const isWin = process.platform === "win32";
+  const browser = process.env.IFOOD_HEADER_BROWSER || (isMac ? "Mac OS" : isWin ? "Windows" : "Linux");
+  const deviceModel =
+    process.env.IFOOD_HEADER_DEVICE_MODEL || (isMac ? "Macintosh Chrome" : isWin ? "Windows Chrome" : "Linux Chrome");
+  const ua = isMac
+    ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+    : isWin
+      ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+      : "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+  return {
+    app_version: "9.141.4",
+    browser,
+    platform: "Desktop",
+    "user-agent": ua,
+    "x-device-model": deviceModel,
+  };
+}
+
 /** Axios instance for every request to iFood. */
 export const ifoodHttp = axios.create({
   timeout: 20_000,

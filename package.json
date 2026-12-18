@@ -29,7 +29,8 @@
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "test": "tsx --test test/*.test.ts",
-    "pin:set": "tsx scripts/pin-set.ts"
+    "pin:set": "tsx scripts/pin-set.ts",
+    "doctor": "tsx scripts/doctor.ts"
   },
   "keywords": [
     "mcp",

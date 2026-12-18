@@ -177,7 +177,18 @@ test("set_payment_method after approval voids it", async () => {
     expectedTotal: 10,
   });
   assert.equal(guard.approve(a.id, "482913"), null);
-  await executeTool(def("ifood_cart_set_payment_method"), { cartId: "cart-7", paymentMethods: ["x"] }, provider, ctx);
+  // Malformed paymentMethods fails local validation and must NOT void the approval.
+  const badPay = await executeTool(def("ifood_cart_set_payment_method"), { cartId: "cart-7", paymentMethods: ["x"] }, provider, ctx);
+  assert.equal(badPay.isError, true);
+  assert.equal(guard.get(a.id)?.status, "approved");
+
+  // Valid payment method change voids the approval before calling iFood.
+  await executeTool(
+    def("ifood_cart_set_payment_method"),
+    { cartId: "cart-7", paymentMethods: ["75354fd8-0000-4000-8000-00000000c0de"] },
+    provider,
+    ctx
+  );
   const r = await executeTool(def("ifood_checkout"), { approvalId: a.id }, provider, ctx);
   assert.equal(r.isError, true);
   assert.match(text(r), /invalidated/);
@@ -249,4 +260,130 @@ test("request_approval tells the bot the real way to approve: no PIN talk once F
   const steps = JSON.parse(text(await ask())).nextSteps as string;
   assert.match(steps, /Face ID/);
   assert.match(steps, /Não fale em PIN/);
+});
+
+test("401 on read-only tool calls onUnauthorized and retries once with fresh token; writes never retry", async () => {
+  const { AxiosError } = await import("axios");
+  const { ifoodHttp: http } = await import("../src/security/net.ts");
+  const prevReq = http.request;
+  let attempts = 0;
+  let unauthCalls = 0;
+  let tokVersion = 1;
+  const rotatingProvider = {
+    onUnauthorized() {
+      unauthCalls++;
+      tokVersion = 2;
+    },
+    async getValidToken() {
+      return { token: fakeJwt(Math.floor(Date.now() / 1000) + 3600) + tokVersion, accountId: "acc-1" };
+    },
+  };
+  (http as unknown as { request: (c: Call) => Promise<unknown> }).request = async (c: Call) => {
+    attempts++;
+    if (attempts === 1) {
+      throw new AxiosError("Unauthorized", "ERR_BAD_REQUEST", undefined, undefined, { status: 401, data: { message: "expired" } } as never);
+    }
+    calls.push(c);
+    return { status: 200, data: { ok: true } };
+  };
+  try {
+    const r = await executeTool(def("ifood_addresses"), {}, rotatingProvider);
+    assert.equal(r.isError, undefined);
+    assert.equal(unauthCalls, 1);
+    assert.equal(attempts, 2);
+
+    // Non-retryable write (cart create): must NEVER retry after 401
+    attempts = 0;
+    unauthCalls = 0;
+    tokVersion = 1;
+    const w = await executeTool(def("ifood_cart_create"), { merchant: { id: "m1" }, items: [{ id: "i1", quantity: 1 }] }, rotatingProvider);
+    assert.equal(w.isError, true);
+    assert.equal(unauthCalls, 1);
+    assert.equal(attempts, 1);
+  } finally {
+    (http as unknown as { request: typeof prevReq }).request = prevReq;
+  }
+});
+
+test("merchant catalog and search compacting + filtering + search cache", async () => {
+  const { ifoodSearchCache } = await import("../src/search/cache.ts");
+  ifoodSearchCache.clear();
+  calls.length = 0;
+
+  // Compact catalog with query/category filters
+  nextResponse = () => ({
+    status: 200,
+    data: {
+      data: {
+        menu: [
+          {
+            name: "Lanches",
+            itens: [
+              { id: "it-1", description: "X-Salada Especial", details: "Pão, carne e salada", unitPrice: 24.5, choices: [{ name: "Ponto" }], resources: ["huge"] },
+              { id: "it-2", description: "X-Bacon", unitPrice: 28, unitOriginalPrice: 32 },
+            ],
+          },
+          {
+            name: "Bebidas",
+            itens: [{ id: "it-3", description: "Coca-Cola 350ml", unitPrice: 7.5 }],
+          },
+        ],
+      },
+    },
+  });
+  const cat = JSON.parse(text(await executeTool(def("ifood_merchant_catalog"), { merchantId: "m-1", query: "salada" }, provider)));
+  assert.equal(cat.compact, true);
+  assert.equal(cat.totalItems, 3);
+  assert.equal(cat.matchedItems, 1);
+  assert.equal(cat.categories[0].items[0].id, "it-1");
+  assert.equal(cat.categories[0].items[0].price, 24.5);
+  assert.equal(cat.categories[0].items[0].choiceGroups, 1);
+
+  const rawCat = JSON.parse(text(await executeTool(def("ifood_merchant_catalog"), { merchantId: "m-1", compact: false }, provider)));
+  assert.ok(rawCat.data.menu);
+
+  // Compact search + cache hit when ctx.userKey is present
+  calls.length = 0;
+  nextResponse = () => ({
+    status: 200,
+    data: {
+      sections: [
+        {
+          cards: [
+            {
+              cardType: "MERCHANT_LIST_WITH_ITEMS_CAROUSEL",
+              data: {
+                contents: [
+                  {
+                    id: "m-1",
+                    name: "Mercado Bom",
+                    available: true,
+                    distance: 1.2,
+                    userRating: 4.8,
+                    deliveryInfo: { fee: 599, timeMinMinutes: 20, timeMaxMinutes: 30 },
+                    items: [{ id: "p-1", name: "Leite Integral 1L", available: false, pricing: { unitPrice: 549 } }],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  const ctx = { userKey: "cache-user" };
+  const s1 = JSON.parse(text(await executeTool(def("ifood_search"), { term: "leite", latitude: -23.5, longitude: -46.6, tab: "items" }, provider, ctx)));
+  assert.equal(s1.compact, true);
+  assert.equal(s1.items[0].itemId, "p-1");
+  assert.equal("available" in s1.items[0], false, "unreliable item available flag must be stripped");
+  assert.equal(calls.length, 1);
+
+  // Second call hits cache without touching iFood
+  await executeTool(def("ifood_search"), { term: "Leite", latitude: -23.5, longitude: -46.6, tab: "items" }, provider, ctx);
+  assert.equal(calls.length, 1);
+
+  // noCache: true bypasses cache
+  await executeTool(def("ifood_search"), { term: "leite", latitude: -23.5, longitude: -46.6, tab: "items", noCache: true }, provider, ctx);
+  assert.equal(calls.length, 2);
+  ifoodSearchCache.clear();
 });

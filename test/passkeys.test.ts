@@ -237,7 +237,11 @@ test("after a passkey exists: the PIN neither approves nor enrolls", async () =>
   const a = newApproval();
   const page = await (await fetch(`${base}/checkout/approve/${a.id}`)).text();
   assert.doesNotMatch(page, /name="pin"/);
+  assert.doesNotMatch(page, /Face ID ou PIN/);
   assert.match(page, /data-mode="approve"/);
+  // Request arriving through a local reverse proxy (tailscale serve) with X-Forwarded-For works cleanly
+  const proxied = await fetch(`${base}/checkout/approve/${a.id}`, { headers: { "x-forwarded-for": "100.64.0.10" } });
+  assert.equal(proxied.status, 200);
   const viaPin = await postForm(`/checkout/approve/${a.id}`, { pin: FAKE_PIN });
   assert.equal(viaPin.status, 400);
   assert.equal(setup.guard.get(a.id)?.status, "pending");

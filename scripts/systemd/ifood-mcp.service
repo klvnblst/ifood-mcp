@@ -1,0 +1,27 @@
+# iFood MCP HTTP server (localhost only; approvals on APPROVAL_PORT).
+# Install:
+#   mkdir -p ~/.config/systemd/user/ifood-mcp.service.d
+#   sed -e "s#@REPO@#$PWD#g" -e "s#@NODE@#$(which node)#g" scripts/systemd/ifood-mcp.service > ~/.config/systemd/user/ifood-mcp.service
+#   cp scripts/systemd/ifood-mcp-ipv4.conf ~/.config/systemd/user/ifood-mcp.service.d/ipv4.conf
+#   systemctl --user daemon-reload && systemctl --user enable --now ifood-mcp
+[Unit]
+Description=iFood MCP server (bot de compras, localhost only, pedidos via Chrome visível)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+Environment=NODE_ENV=production
+Environment=DISPLAY=:0
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODE@ "@REPO@/build/http-server.js"
+Restart=on-failure
+RestartSec=10
+UMask=0077
+# NoNewPrivileges desligado: ele impede o sandbox do próprio Chrome (que protege mais)
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -91,6 +91,9 @@ export function startApprovalServer(s: ApprovalSetup): Server {
 
   const app = express();
   app.disable("x-powered-by");
+  // This listener only binds 127.0.0.1 and sits behind a local reverse proxy (e.g. tailscale serve),
+  // which sends X-Forwarded-For. Trusting loopback avoids express-rate-limit ValidationErrors and keys by client IP.
+  app.set("trust proxy", "loopback");
   app.use(securityHeaders({ https: s.publicUrl.startsWith("https:") }));
   // Reject anything not addressed to us (DNS-rebinding guard).
   app.use((req, res, next) => {
