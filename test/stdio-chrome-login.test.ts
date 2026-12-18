@@ -16,9 +16,10 @@ const dir = mkdtempSync(join(tmpdir(), "ifood-stdio-"));
 process.env.IFOOD_TRANSPORT = "browser";
 process.env.IFOOD_TOKEN_FILE = join(dir, "tokens.enc");
 // The live stdio .env sets IFOOD_ACCOUNT_ID but not ALLOWED_IFOOD_ACCOUNT_IDS.
-delete process.env.ALLOWED_IFOOD_ACCOUNT_IDS;
+// Emptied, not deleted: dotenv would fill a missing variable from the developer's real .env.
+process.env.ALLOWED_IFOOD_ACCOUNT_IDS = "";
 for (const k of ["IFOOD_ACCESS_TOKEN", "IFOOD_REFRESH_TOKEN", "IFOOD_TOKEN_ENCRYPTION_KEY", "IFOOD_DEVICE_ID", "IFOOD_SESSION_ID"]) {
-  delete process.env[k];
+  process.env[k] = "";
 }
 
 const { EnvTokenProvider, setStdioCookieSourceForTests, executeTool, toolDefinitions } = await import("../src/index.ts");
