@@ -5,7 +5,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-blue.svg)](https://www.typescriptlang.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%2BOAuth-purple.svg)](https://modelcontextprotocol.io/)
 
-Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) **não oficial** para o [iFood](https://www.ifood.com.br). Com ele, qualquer assistente de IA compatível com MCP pode buscar restaurantes e comida, montar o carrinho e preparar pedidos. **Nenhuma compra é feita sem a sua aprovação, com Face ID (passkey) ou PIN.**
+Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) **não oficial** para o [iFood](https://www.ifood.com.br). Com ele, qualquer assistente de IA compatível com MCP pode buscar restaurantes e comida, montar o carrinho e preparar pedidos. **Nenhuma compra é feita sem a sua aprovação, com Face ID (passkey), pelo Telegram ou com PIN.**
 
 > Sem vínculo com o iFood. Usa a API web pública do app de consumidor, para uso pessoal.
 
@@ -19,25 +19,24 @@ Este servidor dá aos assistentes de IA (Claude Code, Claude Desktop, Cursor, Co
 - 🛒 Montar o carrinho com itens, forma de entrega e pagamento
 - 💳 Listar suas formas de pagamento e endereços salvos
 - 📦 Listar pedidos anteriores, acompanhar pedidos em andamento, ver detalhes e pedir de novo
-- ✅ Preparar uma compra que **só você aprova**, com Face ID (passkey) ou PIN numa página de aprovação. A IA nunca paga sozinha.
+- ✅ Preparar uma compra que **só você aprova**, com Face ID (passkey) ou PIN numa página de aprovação, ou pelos botões de um bot do Telegram. A IA nunca paga sozinha.
 - 🎁 Ver cartões de fidelidade, benefícios da carteira e cupons
 - 📍 Explorar a home, as categorias e as páginas de navegação
 
-## Dois modos de autenticação
+## Dois modos de uso
 
 | Modo | Transporte | Login | Ideal para |
 | --- | --- | --- | --- |
-| **HTTP + OAuth 2.1** | Streamable HTTP | Código OTP real do iFood (e‑mail / SMS / WhatsApp) numa página de login | Servidor remoto, vários clientes |
-| **stdio** | Entrada / saída padrão | Tokens copiados do DevTools do navegador para um `.env` | Uso local, um usuário, mais rápido de configurar |
+| **HTTP + OAuth 2.1** (recomendado) | Streamable HTTP | Botão **"Entrar com o meu Chrome"** na página de login (ou o código OTP do iFood, quando ele aceita) | Deixar rodando como serviço e conectar um ou mais clientes |
+| **stdio** | Entrada / saída padrão | O login do Chrome do iFood (ou tokens copiados do DevTools, no modo direto) | Um usuário e um cliente, que abre o servidor sozinho |
 
-Os dois modos funcionam de forma independente e usam as mesmas ferramentas.
+Os dois modos usam as mesmas ferramentas e o mesmo Chrome só do iFood. Escolha um: dois servidores no mesmo perfil do Chrome disputam a mesma aba.
 
 ## Pré-requisitos
 
 - [Node.js](https://nodejs.org/en/download) **≥ 20**
 - Uma conta ativa no iFood
-- Modo HTTP+OAuth: nada além disso, a página de login cuida de tudo
-- Modo stdio: um JWT recente tirado do DevTools do navegador (veja abaixo)
+- **Google Chrome e uma sessão gráfica** no mesmo PC: o iFood bloqueia pedidos que não vêm de um navegador ([por quê](#o-ifood-bloqueia-servidores-use-um-chrome-só-para-o-ifood)). Os scripts e serviços deste repositório são para Linux com systemd.
 
 Confira a instalação com `node -v` e `npm -v`.
 
@@ -59,16 +58,15 @@ git config core.hooksPath .githooks   # ativa a trava que impede commit de .env 
 
 ```bash
 cp .env.example .env && chmod 600 .env
-# Gera a chave de assinatura dos JWTs (≥32 caracteres)
+# Gera a chave que assina os JWTs e a que criptografa o login salvo
 sed -i "s/^MCP_JWT_SECRET=.*/MCP_JWT_SECRET=$(openssl rand -hex 32)/" .env
-# Depois edite o .env:
-#   PORT=3001 e PUBLIC_URL=http://localhost:3001
-#   ALLOWED_IFOOD_ACCOUNT_IDS=<id da sua conta iFood>   (veja abaixo)
-# Depois, para habilitar compras aprovadas, guarde o PIN como hash:
-#   npm run pin:set
+sed -i "s/^IFOOD_TOKEN_ENCRYPTION_KEY=.*/IFOOD_TOKEN_ENCRYPTION_KEY=$(openssl rand -hex 32)/" .env
+# Depois:
+#   1. configure o Chrome só do iFood (próxima seção)
+#   2. preencha ALLOWED_IFOOD_ACCOUNT_IDS no .env (veja abaixo)
+#   3. para habilitar compras aprovadas, guarde o PIN como hash: npm run pin:set
 
-# Roda com recarga automática
-npm run dev
+npm run start:http   # servidor em http://localhost:3000
 ```
 
 > **Como descobrir o ID da sua conta:** deixe `ALLOWED_IFOOD_ACCOUNT_IDS` vazio e faça login uma vez. O login será recusado e a página mostra o ID da sua conta. Cole o ID no `.env`, reinicie e conecte de novo. Daí em diante, ninguém mais consegue logar no seu servidor.
@@ -116,22 +114,34 @@ Como funciona e quais são os limites:
 - **O login acompanha o Chrome:** o site do iFood renova o próprio login e troca o refresh token a cada renovação. Por isso, neste modo, o servidor nunca gasta o refresh token (isso deslogaria o site). Quando o acesso salvo vence, ele lê o login atual na aba do iFood (recarregando a aba, se preciso). Enquanto esse Chrome estiver logado no iFood, você não precisa logar de novo. Ele só aceita a mesma conta.
 - O botão só existe com o servidor em localhost (`PUBLIC_URL` e `HOST`) e só responde a pedidos feitos neste PC, direto, sem proxy no meio e pela própria página de login.
 - **Fica quieto quando o bot não está em uso:** o servidor só se conecta ao Chrome na primeira chamada ao iFood (não ao ligar) e não renova nada em segundo plano. Assim não aparecem "Permitir?" nem captcha à toa.
-- **Uma aba só, sempre a mesma:** o servidor só se liga à aba que ele abriu, nunca às suas outras abas (nem a uma aba do iFood que você abriu). Ele anota qual é a aba dele no arquivo `server-tab`, dentro da pasta do perfil (`IFOOD_BROWSER_ATTACH_DIR`, permissão 0600), assim que pega a aba. Ao reiniciar, ele volta para essa mesma aba, do jeito que ela estiver, **sem recarregar**: só recarrega se o cookie anti-bot tiver vencido. Por quê: cada aba nova do iFood carregada do zero faz a PerimeterX mostrar o "Pressione e segure" de novo, e o servidor em stdio quase sempre é encerrado à força (sem desligar direito), então antes ele abria uma aba nova a cada reinício. Se a aba anotada não existir mais (Chrome reiniciado, aba fechada), ele usa uma aba em branco ou abre uma, sem perguntar nada, e anota a nova.
+- **Uma aba só, sempre a mesma:** o servidor só se liga à aba que ele abriu, nunca às suas outras abas (nem a uma aba do iFood que você abriu). O ID dessa aba fica no arquivo `server-tab`, na pasta do perfil (permissão 0600). Ao reiniciar, ele volta para ela **sem recarregar**, a menos que o cookie anti-bot tenha vencido, porque cada aba nova do iFood pode trazer o "Pressione e segure" de volta. Se a aba não existir mais ou tiver travado, ele usa outra e anota a nova.
 - Ao desligar (inclusive quando o cliente fecha o stdin ou manda SIGTERM/SIGINT no modo stdio), ele solta a aba, ainda no iFood, e se desconecta, sem fechar o Chrome.
 - Você aceita o risco: automatizar a sua conta pode ir contra os termos de uso do iFood.
 - **Alternativa não recomendada:** sem `IFOOD_BROWSER_ATTACH_DIR`, o servidor se liga ao seu Chrome do dia a dia (`~/.config/google-chrome`), pela opção `chrome://inspect/#remote-debugging`, do mesmo jeito. Funciona, mas expõe o navegador pessoal enquanto a opção estiver ligada.
 - Também existe `IFOOD_BROWSER_MODE=launch`, em que o próprio servidor abre o Chrome pelo Puppeteer. Nos nossos testes, a Cloudflare fica em loop de verificação nesse modo. Use o `ifood-chrome.sh`.
 - Com este modo, o login por código também chega ao iFood, mas ele pode responder **428** (pede um captcha que só o site faz). Use **"Entrar com o meu Chrome"**. Colar tokens (`ENABLE_TOKEN_PASTE=1`) continua existindo como último recurso.
 
-Depois registre o servidor no seu cliente.
+#### Deixar rodando como serviço (Linux, systemd)
+
+```bash
+mkdir -p ~/.config/systemd/user
+sed -e "s#@REPO@#$PWD#g" -e "s#@NODE@#$(which node)#g" scripts/systemd/ifood-mcp.service > ~/.config/systemd/user/ifood-mcp.service
+systemctl --user daemon-reload && systemctl --user enable --now ifood-mcp
+npm run doctor   # confere a instalação, sem mostrar segredos
+```
+
+- **Para atualizar:** `git pull && npm install && npm run build && systemctl --user restart ifood-mcp`.
+- **Erros "fetch failed" de vez em quando?** Pode ser IPv6 sem rota. Use o ajuste de `scripts/systemd/ifood-mcp-ipv4.conf` (as instruções estão no topo do `ifood-mcp.service`).
+
+#### Conectar o seu cliente
 
 ##### Claude Code
 
 ```bash
-claude mcp add --transport http ifood http://localhost:3001/mcp
+claude mcp add --transport http ifood http://localhost:3000/mcp
 ```
 
-Rode `/mcp` dentro do Claude Code e clique em `ifood`. O navegador abre a página de login. Entre com o seu e‑mail do iFood e o código de 6 dígitos que chega por WhatsApp, SMS ou e‑mail.
+Rode `/mcp` dentro do Claude Code e clique em `ifood`. O navegador abre a página de login: clique em **"Entrar com o meu Chrome"**.
 
 ##### Cursor
 
@@ -142,7 +152,7 @@ Adicione ao `~/.cursor/mcp.json`:
   "mcpServers": {
     "ifood": {
       "type": "http",
-      "url": "http://localhost:3001/mcp"
+      "url": "http://localhost:3000/mcp"
     }
   }
 }
@@ -153,32 +163,26 @@ O Cursor inicia o login OAuth no primeiro uso.
 ##### Codex
 
 ```bash
-codex mcp add --transport http ifood http://localhost:3001/mcp
+codex mcp add --transport http ifood http://localhost:3000/mcp
 ```
 
 #### Opção B: stdio (um usuário)
 
-Pegue suas credenciais do iFood no DevTools do navegador:
+##### Com o Chrome do iFood (recomendado)
 
-1. Abra o [iFood](https://www.ifood.com.br) e entre na sua conta
-2. Abra o DevTools, vá na aba Network, recarregue a página e faça qualquer ação (por exemplo, abrir um restaurante)
-3. Clique em qualquer requisição `site-api`
-4. Copie o valor do cabeçalho `authorization`, sem o prefixo `Bearer `
-5. Na aba de cookies, copie `aRefreshToken`, `aDeviceId`, `aSessionId` e `aAccountId`
-6. Coloque tudo num `.env`:
+Configure o Chrome só do iFood como na Opção A (a seção "O iFood bloqueia servidores") e registre o servidor no cliente. Exemplo com o Claude Code:
 
 ```bash
-cp .env.example .env && chmod 600 .env
-# preencha IFOOD_ACCESS_TOKEN, IFOOD_REFRESH_TOKEN, IFOOD_ACCOUNT_ID, IFOOD_DEVICE_ID, IFOOD_SESSION_ID
-# opcional: IFOOD_TOKEN_ENCRYPTION_KEY=$(openssl rand -hex 32) para guardar os tokens renovados (criptografados) entre reinícios
-# opcional: npm run pin:set para habilitar compras. A aprovação fica em http://127.0.0.1:3939/checkout/approve/<id>
+claude mcp add --transport stdio ifood \
+  --env IFOOD_TRANSPORT=browser \
+  --env IFOOD_BROWSER_MODE=attach \
+  --env IFOOD_BROWSER_ATTACH_DIR=/home/<você>/.ifood-mcp/chrome-ifood \
+  --env IFOOD_BROWSER_START_SERVICE=ifood-chrome \
+  --env IFOOD_ACCOUNT_ID=<id da sua conta iFood> \
+  -- node /caminho/absoluto/para/ifood-mcp/build/index.js
 ```
 
-> **stdio com o Chrome do iFood (`IFOOD_TRANSPORT=browser`):** o login acompanha o Chrome, como no modo HTTP. O servidor nunca gasta o refresh token (isso deslogaria o site), então deixe `IFOOD_REFRESH_TOKEN` vazio. Quando o acesso vence, e no máximo uma vez por minuto enquanto ele vale, o servidor lê o login atual (token, `aDeviceId`, `aSessionId`) na aba do iFood dele e usa esses valores nos pedidos. Isso só acontece quando o bot usa o iFood, nunca em segundo plano. `IFOOD_ACCOUNT_ID` é obrigatório: só essa conta é aceita (se `ALLOWED_IFOOD_ACCOUNT_IDS` estiver preenchida, ela também vale). `IFOOD_ACCESS_TOKEN`, `IFOOD_DEVICE_ID` e `IFOOD_SESSION_ID` passam a ser opcionais. Se o Chrome estiver fechado ou deslogado, o bot recebe o motivo e o servidor usa o último acesso salvo enquanto ele valer.
-
-##### Claude Desktop
-
-Edite `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) ou `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+Em clientes configurados por JSON (Claude Desktop, Cursor):
 
 ```json
 {
@@ -187,26 +191,26 @@ Edite `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) 
       "command": "node",
       "args": ["/caminho/absoluto/para/ifood-mcp/build/index.js"],
       "env": {
-        "IFOOD_ACCESS_TOKEN": "eyJraWQi...",
-        "IFOOD_ACCOUNT_ID": "fa0ac7f3-...",
-        "IFOOD_DEVICE_ID": "1141f82b-...",
-        "IFOOD_SESSION_ID": "97fe984b-..."
+        "IFOOD_TRANSPORT": "browser",
+        "IFOOD_BROWSER_MODE": "attach",
+        "IFOOD_BROWSER_ATTACH_DIR": "/home/<você>/.ifood-mcp/chrome-ifood",
+        "IFOOD_BROWSER_START_SERVICE": "ifood-chrome",
+        "IFOOD_ACCOUNT_ID": "<id da sua conta iFood>"
       }
     }
   }
 }
 ```
 
-##### Claude Code (stdio)
+- **O login acompanha o Chrome**, como no modo HTTP: o servidor lê o acesso atual na aba dele só quando o bot usa o iFood (no máximo uma vez por minuto enquanto o acesso vale). Ele nunca gasta o refresh token, então não preencha `IFOOD_REFRESH_TOKEN`.
+- **`IFOOD_ACCOUNT_ID` é obrigatório** e só essa conta é aceita. Se `ALLOWED_IFOOD_ACCOUNT_IDS` também estiver preenchida, a conta precisa estar nas duas. O ID é o cookie `aAccountId` do site do iFood.
+- **Chrome fechado ou deslogado:** o bot recebe o motivo, e o último acesso salvo continua em uso enquanto valer.
+- **Compras:** rode `npm run pin:set` e passe o `CHECKOUT_APPROVAL_PIN_HASH` gerado ao servidor. A aprovação fica em `http://127.0.0.1:3939/checkout/approve/<id>`.
+- O servidor só lê o `.env` da pasta em que é iniciado. Por isso os exemplos passam as variáveis pelo cliente.
 
-```bash
-claude mcp add --transport stdio ifood \
-  --env IFOOD_ACCESS_TOKEN=eyJraWQi... \
-  --env IFOOD_ACCOUNT_ID=fa0ac7f3-... \
-  --env IFOOD_DEVICE_ID=1141f82b-... \
-  --env IFOOD_SESSION_ID=97fe984b-... \
-  -- node /caminho/absoluto/para/ifood-mcp/build/index.js
-```
+##### Com tokens do DevTools (modo direto, hoje bloqueado)
+
+Sem `IFOOD_TRANSPORT=browser`, os pedidos saem direto do Node, e hoje o iFood costuma recusá-los com **403**. Se quiser tentar, passe `IFOOD_ACCESS_TOKEN` (cabeçalho `authorization` de uma requisição `site-api`, sem o `Bearer `) e os cookies do site: `IFOOD_REFRESH_TOKEN` (`aRefreshToken`), `IFOOD_ACCOUNT_ID` (`aAccountId`), `IFOOD_DEVICE_ID` (`aDeviceId`) e `IFOOD_SESSION_ID` (`aSessionId`). Com `IFOOD_TOKEN_ENCRYPTION_KEY`, os tokens renovados ficam salvos criptografados entre reinícios.
 
 ## Ferramentas disponíveis
 
@@ -229,7 +233,7 @@ claude mcp add --transport stdio ifood \
 ### 🔍 Busca
 | Ferramenta | Descrição |
 | --- | --- |
-| `ifood_search` | Busca por termo e localização. `tab: "merchants"` (padrão) lista lojas; `tab: "items"` lista produtos de todas as lojas |
+| `ifood_search` | Busca por termo e localização. `tab: "merchants"` (padrão) lista lojas; `tab: "items"` lista produtos de todas as lojas. Resposta resumida (`compact: false` traz tudo) e guardada por 2 min (`noCache: true` busca de novo) |
 | `ifood_compare_prices` | Compara o preço de um produto em todas as lojas e mercados próximos: do mais barato ao mais caro, com taxa de entrega, preço com entrega, preço por kg/L e, em farmácia, preço por comprimido/cápsula. Aceita `brands` para também buscar "<termo> <marca>" |
 | `ifood_filter_options` | Filtros de busca disponíveis (categorias, dieta, preço) |
 | `ifood_home` | Home da sua região |
@@ -240,7 +244,7 @@ claude mcp add --transport stdio ifood \
 | Ferramenta | Descrição |
 | --- | --- |
 | `ifood_merchant_info` | Taxa e formas de entrega, horários, nota, endereço |
-| `ifood_merchant_catalog` | Cardápio completo, com itens, preços e adicionais |
+| `ifood_merchant_catalog` | Cardápio com itens, preços e categorias. Resumido, com filtros `query` e `category`; `compact: false` traz tudo, inclusive adicionais |
 | `ifood_item_detail` | Detalhes de um item (preço, descrição, opções) |
 | `ifood_customer_merchant_items` | Itens que você já pediu numa loja |
 | `ifood_reviews` | Avaliações da loja, paginadas |
@@ -272,7 +276,8 @@ bot: ifood_checkout_request_approval { cartId, expectedItems, expectedTotal, che
                            total do carrinho == valor do pagamento == expectedTotal, ≤ CHECKOUT_MAX_TOTAL_BRL
        → approvalUrl
 bot → você: "Pedido pronto: 2× Whopper, 1× Coca, R$ 62,90. Aprove aqui: <approvalUrl>"
-você: abre o link, confere o resumo gerado pelo servidor e aprova com Face ID (ou PIN, se ainda não cadastrou passkey)
+você: abre o link, confere o resumo gerado pelo servidor e aprova com Face ID (ou PIN, se ainda não cadastrou passkey),
+      ou toca em Aprovar no bot do Telegram
 bot: ifood_checkout_status → "approved" → ifood_checkout { approvalId }
 bot: ifood_active_orders / ifood_order_detail para acompanhar a entrega
 ```
@@ -347,23 +352,23 @@ Depois de conectar, peça ao seu assistente:
 ## Arquitetura
 
 ```
-┌──────────────────┐    OAuth 2.1     ┌─────────────────────┐    Bearer JWT     ┌─────────────────┐
+┌──────────────────┐    OAuth 2.1     ┌─────────────────────┐   aba do Chrome   ┌─────────────────┐
 │  Assistente IA   │◄────────────────►│  servidor ifood-mcp │◄─────────────────►│  API do iFood   │
 │  (Claude/Cursor) │   endpoint /mcp  │   (Express + MCP)   │   site-api / wsl. │  (web consumer) │
 └──────────────────┘                  └─────────────────────┘                   └─────────────────┘
                                               │
                                               ▼
                                       ┌──────────────┐
-                                      │  /login      │  HTML: OTP do iFood
-                                      │  (navegador) │  e‑mail / SMS / WhatsApp
+                                      │  /login      │  "Entrar com o meu Chrome"
+                                      │  (navegador) │  ou código OTP do iFood
                                       └──────────────┘
 ```
 
 - **Transporte sem estado:** cada chamada a `/mcp` cria um `StreamableHTTPServerTransport` e um `McpServer` novos, ligados à sessão do usuário logado. Assim, vários usuários funcionam ao mesmo tempo sem sessão fixa.
 - **Sessões salvas criptografadas:** no modo direto, o par de JWTs do iFood de cada usuário é renovado automaticamente (o laço confere a cada 60s). No modo Chrome não há nada em segundo plano: o login é lido do Chrome só quando o bot usa o iFood. Com `IFOOD_TOKEN_ENCRYPTION_KEY`, os logins (clientes OAuth, refresh tokens e tokens do iFood) são gravados em `~/.ifood-mcp/http-state.enc` (AES-256-GCM, 0600); sem ela, ficam só em memória. Roda num único processo; para escalar horizontalmente, troque por Redis.
 - **Transporte pelo navegador** (`src/security/browser-transport.ts`): com `IFOOD_TRANSPORT=browser`, o cliente HTTP do iFood troca o envio direto por um `fetch` dentro de uma aba do Chrome em www.ifood.com.br. Continuam valendo a lista de hosts do iFood, o bloqueio de redirecionamentos e os limites de tempo e tamanho.
-- **Espaçamento das chamadas ao iFood** (`src/security/pacer.ts`): todas as chamadas passam por uma fila, uma de cada vez. Entre duas buscas há pelo menos 2 s (`IFOOD_SEARCH_GAP_MS`), e entre outras chamadas, 300 ms. Se o iFood responder 429 ("muitas requisições"), o servidor pausa as chamadas desse tipo pelo tempo do `Retry-After` (ou 20 s) e tenta de novo uma única vez, mas só leituras e buscas. Carrinho, pagamento e checkout nunca são repetidos automaticamente. Uma busca que ficaria mais de 30 s na fila é recusada na hora, com uma mensagem que pede ao bot para buscar um termo por vez.
-- **Trava de compra** (`src/checkout/`): o servidor registra cada resposta de carrinho do iFood, confere itens e totais, e exige aprovação humana com PIN antes de `ifood_checkout` enviar qualquer coisa.
+- **Espaçamento das chamadas ao iFood** (`src/security/pacer.ts`): todas as chamadas passam por uma fila, uma de cada vez. Entre duas buscas há pelo menos 2 s (`IFOOD_SEARCH_GAP_MS`), e entre outras chamadas, 300 ms. Se o iFood responder 429 ("muitas requisições"), o servidor pausa as chamadas desse tipo pelo tempo do `Retry-After` (ou 20 s) e tenta de novo uma única vez, mas só leituras e buscas. Carrinho, pagamento e checkout nunca são repetidos automaticamente. Buscas iguais em até 2 min vêm de um cache em memória (`IFOOD_SEARCH_CACHE_TTL_MS`). Uma busca que ficaria mais de 30 s na fila é recusada na hora, com uma mensagem que pede ao bot para buscar um termo por vez.
+- **Trava de compra** (`src/checkout/`): o servidor registra cada resposta de carrinho do iFood, confere itens e totais, e exige aprovação humana (Face ID, Telegram ou PIN) antes de `ifood_checkout` enviar qualquer coisa.
 - **OAuth 2.1 + PKCE S256**, JWTs HS256 presos à audiência, e refresh tokens opacos com rotação.
 - **Fluxo OTP do iFood em 5 etapas**, em `src/http/ifood-auth.ts`: `/authorization-codes` → `/access-tokens` → `/challenges` → `/authentications`.
 
@@ -385,13 +390,17 @@ src/
   index.ts              definição das ferramentas + executeTool + entrada stdio
   http-server.ts        Express + OAuth + transporte Streamable HTTP
   ifood-refresh.ts      validade e renovação do JWT do iFood
+  payment-methods.ts    formas de pagamento resumidas
   security/
     net.ts              lista de hosts do iFood permitidos, axios endurecido, validação de IDs, ocultação de segredos
-    secure-file.ts      arquivo de tokens criptografado com AES-256-GCM (stdio)
+    secure-file.ts      arquivos de login criptografados com AES-256-GCM
+    pacer.ts            fila e espaçamento das chamadas ao iFood
     browser-transport.ts  pedidos ao iFood de dentro de uma aba do Chrome
     browser-session.ts  login do iFood lido do Chrome ("Entrar com o meu Chrome" e renovação)
   search/
     compare.ts          comparação de preços sobre a busca da aba Itens
+    cache.ts            cache curto das buscas
+    compact.ts          respostas resumidas de busca e cardápio
   checkout/
     guard.ts            registro de carrinhos + regras de aprovação (itens, totais, PIN, uso único)
     approval-router.ts  páginas /checkout/approve/:id e /checkout/passkeys
@@ -404,12 +413,18 @@ src/
     security.ts         cabeçalhos/CSP, rate limits, contas permitidas, regra de redirecionamento
     ui.ts               HTML compartilhado (escape, layout)
     store.ts            armazenamento em memória (OAuth e tokens do iFood)
+    persist.ts          sessões salvas em disco, criptografadas
     provider.ts         implementação do OAuthServerProvider
-    session-provider.ts SessionTokenProvider + renovação em segundo plano
-    login-router.ts     páginas HTML do login OTP
+    session-provider.ts login do iFood de cada usuário (em segundo plano só no modo direto)
+    login-router.ts     páginas de login (Chrome, OTP, colar tokens)
     ifood-auth.ts       cliente HTTP do OTP do iFood
-scripts/check-secrets.sh  bloqueia .env, tokens e capturas no git (hook + CI)
-test/                   testes da trava, das ferramentas e da comparação de preços
+scripts/
+  check-secrets.sh      bloqueia .env, tokens e capturas no git (hook + CI)
+  doctor.ts             diagnóstico da instalação (npm run doctor)
+  ifood-chrome.sh       abre o Chrome só do iFood
+  pin-set.ts            guarda o PIN como hash (npm run pin:set)
+  systemd/              modelos de serviço: ifood-mcp e ifood-chrome
+test/                   testes com iFood, Chrome e Telegram simulados
 ```
 
 ## Segurança e aviso legal
@@ -466,11 +481,12 @@ Se você usa uma IA para programar aqui, ela deve seguir o [AGENTS.md](AGENTS.md
 
 - **[Ari Oliveira](https://github.com/AriOliv/ifood-mcp)** escreveu o servidor original: as ferramentas do iFood, o login OTP e o modo HTTP + OAuth.
 - **[David Batista](https://github.com/davidmosiah/ifood-mcp)** escreveu outro MCP do iFood. Este fork aproveitou duas ideias dele: a ferramenta de pedidos em andamento e a ocultação de tokens nas respostas.
-- **[klvnblst](https://github.com/klvnblst)**, com o Claude, fez o reforço de segurança deste fork:
-  - aprovação de compra com PIN;
-  - tokens criptografados;
-  - lista de contas e de redirecionamentos permitidos;
-  - rate limits e cabeçalhos seguros.
+- **[klvnblst](https://github.com/klvnblst)**, com o Claude, mantém este fork:
+  - pedidos e login pelo Chrome só do iFood;
+  - aprovação de compra com Face ID, Telegram ou PIN;
+  - comparação de preços, espaçamento e cache das buscas;
+  - tokens criptografados, listas de contas e redirecionamentos permitidos, rate limits e cabeçalhos seguros.
+- **[Angelo Reale](https://github.com/angeloreale/ifood-mcp)** contribuiu com a aba única do iFood entre reinícios e com o login do Chrome no modo stdio.
 
 ## Licença
 
