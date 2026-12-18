@@ -1,7 +1,7 @@
 {
   "name": "@aol/ifood-mcp",
   "version": "1.1.0",
-  "description": "Unofficial Model Context Protocol server for iFood — browse restaurants, search food, manage cart and place orders via AI.",
+  "description": "Unofficial Model Context Protocol server for iFood — search, compare prices, build carts and order via AI, with human approval for every purchase.",
   "type": "module",
   "main": "build/index.js",
   "types": "build/index.d.ts",
@@ -46,7 +46,8 @@
   ],
   "author": "Ari Oliveira",
   "contributors": [
-    "klvnblst (https://github.com/klvnblst)"
+    "klvnblst (https://github.com/klvnblst)",
+    "Angelo Reale (https://github.com/angeloreale)"
   ],
   "license": "MIT",
   "homepage": "https://github.com/klvnblst/ifood-mcp#readme",
