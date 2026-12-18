@@ -100,7 +100,7 @@ function fakeChrome(tabs: FakeTab[]) {
   return { connect, seen, opened };
 }
 
-function transport(dir: string, connect: any) {
+function transport(dir: string, connect: any, extra: object = {}) {
   return new BrowserTransport({
     mode: "attach",
     attachDir: dir,
@@ -109,6 +109,8 @@ function transport(dir: string, connect: any) {
     connect,
     settleTimeoutMs: 50,
     challengeTimeoutMs: 200,
+    selfRenewTimeoutMs: 50,
+    ...extra,
   });
 }
 
@@ -219,6 +221,42 @@ test("close() lets go of the tab and leaves it on iFood for the next run", async
   await t.close(); // idempotent
   assert.equal(tab.href, HOME);
   assert.equal(saved(dir), "BLANK5");
+});
+
+test("Chrome opened by the server: uses the iFood tab it came up with, without a second load", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ifood-tab-"));
+  dirs.push(dir);
+  writeFileSync(join(dir, SERVER_TAB_FILE), "YESTERDAY\n");
+  const tab = new FakeTab("STARTTAB", ""); // no URL yet: Chrome is still starting
+  setTimeout(() => (tab.href = `${HOME}inicio`), 1500);
+  const chrome = fakeChrome([tab]);
+  let started = 0;
+  const t = transport(dir, chrome.connect, {
+    startService: "ifood-chrome",
+    startChrome: async () => {
+      started++;
+      writeFileSync(join(dir, "DevToolsActivePort"), `${port}\n/devtools/browser/fake-browser\n`);
+    },
+  });
+  assert.equal(await t.ready(), tab);
+  assert.equal(started, 1);
+  assert.deepEqual(tab.gotos, [], "already loaded: no other load");
+  assert.equal(chrome.opened.length, 0, "no second iFood tab");
+  assert.equal(saved(dir), "STARTTAB");
+});
+
+test("expired anti-bot cookie: waits for the open page to renew it instead of reloading", async () => {
+  const dir = profileDir();
+  writeFileSync(join(dir, SERVER_TAB_FILE), "SERVERTAB9\n");
+  const ours = new FakeTab("SERVERTAB9", HOME);
+  ours.pxLeftMs = 0;
+  const t = transport(dir, fakeChrome([ours]).connect, { selfRenewTimeoutMs: 5000 });
+  await t.ready();
+  (ours as any).evaluate = async (_fn: unknown, a: unknown) => (typeof a === "object" ? { status: 200, statusText: "", headers: {}, body: "{}" } : false);
+  setTimeout(() => (ours.pxLeftMs = 5 * 60_000), 300);
+  const r = await t.fetch({ url: `${HOME}x`, method: "GET", headers: {}, timeoutMs: 1000, maxBytes: 1000 });
+  assert.equal(r.status, 200);
+  assert.deepEqual(ours.gotos, []);
 });
 
 test("a crashed tab is forgotten: the next call uses another tab", async () => {
